@@ -382,14 +382,15 @@ hourly_rate_per_vcpu_usd = 0.0085  # derived from the published per-second price
 
 # ------------------------------------------------------------------------------
 # The fast decision layer (experimental): one small scored question at the
-# start of a run, logged and never acted on (docs/configuration.md)
+# start of a run (docs/configuration.md)
 # ------------------------------------------------------------------------------
 [decider]
-enabled = false          # off by default; on costs one small model call per run
-mode = "shadow"          # the only mode: decisions are logged, never acted on
-threshold = 0.6          # uncalibrated; the score a shadow answer would need to escalate
-timeout_seconds = 1.5    # past this the run starts without a decision
-model = ""               # empty: the [llm] slot as configured; a name decides on that model instead
+enabled = false          # enabling adds one model call per task and can cost extra
+mode = "shadow"          # "shadow" logs only; "active" may route a run to escalated_model
+threshold = 0.6          # scores at or above this value are logged as escalated
+timeout_seconds = 1.5    # continue without a score after this wait
+model = ""               # empty: this turn's model, or set a model on the same provider
+escalated_model = ""     # active mode only: the stronger model a hard run is routed to
 
 # ------------------------------------------------------------------------------
 # The squad task ledger (experimental): dispatches a formed squad makes
