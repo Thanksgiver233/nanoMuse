@@ -561,7 +561,7 @@ class MuseAgent:
             return None
         try:
             if self._built_decider is None:
-                self._built_decider = build_decider(self.settings)
+                self._built_decider = build_decider(self.settings, recorder=self.cost_recorder)
             threshold = cfg.threshold
             active = cfg.mode == "active"
             current_model = self._run_model_name()
