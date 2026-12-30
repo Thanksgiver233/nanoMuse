@@ -113,19 +113,29 @@ nanomuse audit --json         # raw lines
 nanomuse audit --verify       # check the hash chain
 ```
 
-Every entry since signing landed carries a hash-chain link (`seq`, `prev`,
-`entry_hash`, HMAC-SHA256 over the entry), so editing, deleting or reordering a
-line after the fact is found by `nanomuse audit --verify`. Lines written before
-signing have no hash fields and verify as unsigned. The signing key is never the
-vault key: it is injected, read from the OS keychain, or kept in its own
-`audit.key` file next to the log (mode 600 on POSIX; on Windows the file's
-access list is read instead, since Windows has no mode bits, and a file open
-to a broad group is refused). The
-chain is tamper-evident, not unforgeable: anyone who holds the device and the
-key can re-sign a whole chain. Key separation is what the
-[gatekeeper](#gatekeeper-opt-in) below is for: it holds a key of its own, in a
-process of its own, and signs a chain of its own; this chain keeps the key
-arrangements described above either way.
+Every entry carries a hash-chain link (`seq`, `prev`, `entry_hash`,
+HMAC-SHA256 over the entry), so editing, deleting or reordering a line
+after the fact is found by `nanomuse audit --verify`. Lines written before
+signing have no hash fields and verify as unsigned. The signing key is
+never the vault key: it is injected, set through `NANOMUSE_AUDIT_KEY`
+(64 hex characters), read from the OS keychain, or kept in
+its own `audit.key` file next to the log (mode 600 on POSIX; on Windows
+the file's access list is read instead, since Windows has no mode bits,
+and a file open to a broad group is refused). Verification never mints a
+key: on a machine without one it says so instead of failing every line.
+The exit code says which happened: 0 when the chain checks out, 1 when a
+line is corrupt or broken, and 2 when verification cannot start at all,
+such as a missing log or no usable key, which prints one clear error
+rather than a traceback or a clean report over zero entries. The chain is
+tamper-evident, not unforgeable: anyone who holds the device and the key
+can re-sign a whole chain, and this page says so out loud.
+
+Appends are coordinated when more than one instance or process writes to
+the same log: each append takes an exclusive lock on a sidecar lock file
+(`audit.jsonl.lock`, `flock` on POSIX and the C runtime's `locking` on
+Windows) and re-reads the chain tail under the lock before signing, so
+interleaved writers produce one chain that verifies instead of forking
+onto a stale tail. Key separation is what the [gatekeeper](#gatekeeper-opt-in) below is for: it holds a key of its own, in a process of its own, and signs a chain of its own; this chain keeps the key arrangements described above either way.
 
 The app's activity sheet (tap the avatar) reads the same file.
 
