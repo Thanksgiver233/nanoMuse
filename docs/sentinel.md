@@ -162,7 +162,9 @@ conservatively:
 
 - Its deny is final. No local permission or prompt settles it.
 - A standing permission it holds settles a call the local policy would have
-  asked about. Both sides read the same approvals file, and when the person
+  asked about, unless the call carries a warning or the conversation is
+  tainted: a warned or tainted call always asks, on both sides. Both sides
+  read the same approvals file, and when the person
   gives a standing permission at the prompt, the Sentinel mirrors it to the
   gatekeeper (a new `grant` request) so its store can settle the next call.
 - Its ask makes the call ask even where the local policy would not; the
