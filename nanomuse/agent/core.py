@@ -786,6 +786,7 @@ class MuseAgent:
             conversation=self.conversation_id,
             parent_conversation=self.parent_conversation_id,
             inherited_context=self.inherited_sentinel_context,
+            execution_llm=self.llm,
         )
         session_token = llm_session.enter(self.session_id)
         turn_token = llm_session.begin_turn(run, self.turns)

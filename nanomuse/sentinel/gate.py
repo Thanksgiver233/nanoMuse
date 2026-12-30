@@ -16,9 +16,9 @@ import json
 import time
 import uuid
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nanomuse.config import SentinelSettings
 from nanomuse.logger import logger
@@ -36,6 +36,9 @@ from nanomuse.sentinel.policy import Decision, Policy, PolicyResult
 from nanomuse.tools.base import BaseTool, CallAssessment, safe_execute
 from nanomuse.ui import UI, ApprovalRequest
 from nanomuse.vault import PLACEHOLDER_RE, CredentialVault
+
+if TYPE_CHECKING:
+    from nanomuse.llm.base import BaseLLM
 
 
 def _note(kind: str, data: dict[str, Any]) -> None:
@@ -67,12 +70,17 @@ class TaskContext:
     parent conversation's taint when it judges the subtask's calls, so a
     subtask cannot be cleaner than the conversation that handed it private
     work. Grants are not inherited through it: an approval given for the
-    parent conversation does not cover the subtask, which asks on its own."""
+    parent conversation does not cover the subtask, which asks on its own.
+
+    ``execution_llm`` is the client the run actually runs on, a per-run
+    override included, so a tool that records who wrote something names that
+    model and not a configured default."""
 
     id: str
     purpose: str = ""
     conversation: str = ""
     parent_conversation: str = ""
+    execution_llm: BaseLLM | None = field(default=None, repr=False, compare=False)
 
     @property
     def conversation_id(self) -> str:
@@ -214,6 +222,7 @@ class Sentinel:
         *,
         parent_conversation: str | None = None,
         inherited_context: SentinelContext | None = None,
+        execution_llm: BaseLLM | None = None,
     ) -> Any:
         """Mark the start of an agent run, within ``conversation`` when it has one.
         Returns a token for :meth:`end_task`.
@@ -232,6 +241,7 @@ class Sentinel:
             purpose=purpose.strip()[:200],
             conversation=(conversation or "").strip(),
             parent_conversation=parent,
+            execution_llm=execution_llm,
         )
         if inherited_context is not None:
             self.inherit_context(inherited_context, ctx.conversation_id)
