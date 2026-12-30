@@ -241,3 +241,81 @@ async def test_a_persisted_grant_stops_covering_when_the_configuration_changes(t
     )
     await back.guard(call("echo", text="3"), Echo())
     assert asks(ui_back) == 0, "the original configuration revives the grant"
+
+
+# ------------------------------------------- target grants across restarts
+
+
+class Sender(BaseTool):
+    name: str = "sender"
+    description: str = "sends data"
+    parameters: dict[str, Any] = {"type": "object", "properties": {"host": {"type": "string"}}}
+
+    def assess(self, args: dict[str, Any]):
+        from nanomuse.schema import RiskLevel
+        from nanomuse.tools.base import CallAssessment
+
+        return CallAssessment(
+            risk=RiskLevel.MODERATE, egress=True, egress_target=args.get("host"), summary="sender"
+        )
+
+    async def execute(self, host: str = "", **_: Any) -> ToolResult:
+        return ToolResult(output=f"sent to {host}")
+
+
+def _sender_gate(tmp_path: Path, name: str, settings: SentinelSettings, path: Path):
+    # A prompt denies, so a call that runs was settled by the grant alone.
+    ui = ScopedUI(scope="once", approve=False)
+    gate = Sentinel(settings, AuditLog(tmp_path / name), ui, persistent_approvals_file=path)
+    return gate, ui
+
+
+async def test_target_grant_settles_its_host_until_policy_changes_and_restart(tmp_path: Path):
+    path = tmp_path / "approvals.json"
+    settings = SentinelSettings(always_ask_tools=["sender"])
+    gate, ui = _sender_gate(tmp_path, "a.jsonl", settings, path)
+    # A standing permission for this one host, as given at an earlier prompt.
+    gate.grants.add("sender", "example.com", "always")
+    result = await gate.guard(call("sender", host="example.com"), Sender())
+    assert result.ok and asks(ui) == 0, "the target grant settles its host"
+    other = await gate.guard(call("sender", host="other.example"), Sender())
+    assert not other.ok and asks(ui) == 1, "another host is not covered"
+
+    # Policy change plus a restart (a fresh Sentinel over the same file):
+    # the grant is paused, so the call asks again instead of running.
+    changed = SentinelSettings(always_ask_tools=["sender"], egress_allowlist=["example.com"])
+    gate2, ui2 = _sender_gate(tmp_path, "b.jsonl", changed, path)
+    refused = await gate2.guard(call("sender", host="example.com"), Sender())
+    assert not refused.ok and asks(ui2) == 1
+
+    # Changing the policy back and restarting revives the same grant.
+    gate3, ui3 = _sender_gate(tmp_path, "c.jsonl", settings, path)
+    revived = await gate3.guard(call("sender", host="example.com"), Sender())
+    assert revived.ok and asks(ui3) == 0
+
+
+async def test_a_remembered_target_grant_binds_one_target_and_pauses_on_policy_change(
+    tmp_path: Path,
+):
+    # A grant recorded by another store over the same file, stamped with
+    # the policy in force there, the way a remembered answer lands.
+    path = tmp_path / "approvals.json"
+    settings = SentinelSettings(always_ask_tools=["sender"])
+    GrantStore(path, fingerprint=lambda: policy_fingerprint(settings)).add(
+        "sender", "example.com", "always"
+    )
+    gate, ui = _sender_gate(tmp_path, "a.jsonl", settings, path)
+    assert (await gate.guard(call("sender", host="example.com"), Sender())).ok
+    assert asks(ui) == 0
+    assert not (await gate.guard(call("sender", host="other.example"), Sender())).ok
+    assert asks(ui) == 1, "the grant covers its target only"
+
+    # After a policy change and a restart the remembered answer asks again.
+    restarted, ui2 = _sender_gate(
+        tmp_path,
+        "b.jsonl",
+        SentinelSettings(always_ask_tools=["sender"], mode="strict"),
+        path,
+    )
+    assert not (await restarted.guard(call("sender", host="example.com"), Sender())).ok
+    assert asks(ui2) == 1
