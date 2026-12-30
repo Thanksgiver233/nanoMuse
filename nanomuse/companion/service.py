@@ -75,22 +75,41 @@ class CompanionService:
         """Start the runtime and its loop.  False when the companion is off."""
         if not self.runtime.start():
             return False
+        self._reopen_squad_store()
         if self.squad_store is not None and self.squad_reconcile is None:
             self.squad_reconcile = reconcile_on_startup(self.squad_store, self.squad_evidence)
             if (
                 self.squad_reconcile.interrupted
                 or self.squad_reconcile.retry_marked
                 or self.squad_reconcile.uncertain
+                or self.squad_reconcile.live
             ):
                 logger.info(
-                    "squad ledger reconciled: {} interrupted, {} uncertain, {} spared one restart",
+                    "squad ledger reconciled: {} interrupted, {} uncertain,"
+                    " {} spared one restart, {} left with a live owner",
                     len(self.squad_reconcile.interrupted),
                     len(self.squad_reconcile.uncertain),
                     len(self.squad_reconcile.retry_marked),
+                    len(self.squad_reconcile.live),
                 )
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._loop(), name="companion")
         return True
+
+    def _reopen_squad_store(self) -> None:
+        """Reopen the squad ledger after a stop closed it.  Opening
+        registers this server as an owner heartbeating in the ledger,
+        which is how another server starting on the same ledger tells
+        this server's live work from abandoned work; stop() closes
+        the store so a stopped server stops claiming to be live."""
+        store = self.squad_store
+        if store is not None and store._closed:
+            self.squad_store = SquadStore(
+                store.path,
+                max_depth=store.max_depth,
+                max_per_root=store.max_per_root,
+                lease_seconds=store.lease_seconds,
+            )
 
     async def stop(self) -> None:
         task, self._task = self._task, None
@@ -101,6 +120,10 @@ class CompanionService:
             except asyncio.CancelledError:
                 pass
         self.runtime.stop()
+        if self.squad_store is not None:
+            # Deregister as an owner: work this server left open is
+            # abandoned from here, not live, for the next startup.
+            self.squad_store.close()
 
     async def _loop(self) -> None:
         while True:
