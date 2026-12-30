@@ -826,3 +826,58 @@ async def test_active_backend_failure_still_runs_the_task(
     assert line["acted"] is False
     assert line["p_escalate"] is None
     assert line["inactive_reason"] == "no_decision"
+
+
+async def test_active_routing_two_apps_each_ledger_gets_its_own_classification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two apps in one process, active routing on both, no global recorder.
+
+    Each app's classification call must land in that app's own ledger
+    (the recorder the agent was handed), never the other app's and never
+    a process-wide fallback: this is the #922 recorder fix exercised
+    through the active path.
+    """
+    assert recording.installed() is None
+    apps = []
+    for name in ("app-one", "app-two"):
+        data_dir = tmp_path / name
+        data_dir.mkdir()
+        cfg = Settings(data_dir=data_dir)
+        cfg.decider.enabled = True
+        cfg.decider.mode = "active"
+        cfg.decider.escalated_model = "strong-model"
+        books = CostLedger(prices={"mock": PriceEntry("mock", 1.0, 2.0)})
+        recorder = TaskCostRecorder(ledger=books, device_id=name)
+        backend = backend_replying({"answers": [{"probabilities": [0.0, 0.0, 0.0, 0.2, 0.8]}]})
+        strong = MockLLM([LLMResponse(content=f"{name} strong answer")])
+        apps.append((name, cfg, books, recorder, backend, strong))
+
+    backends = {cfg.data_dir: backend for _n, cfg, _b, _r, backend, _s in apps}
+    strongs = {cfg.data_dir: strong for _n, cfg, _b, _r, _be, strong in apps}
+
+    def fake_build(cfg: Settings, recorder: object = None) -> Decider:
+        return Decider(
+            backends[cfg.data_dir],
+            settings=DeciderSettings(enabled=True, mode="active"),
+            log_path=cfg.data_dir / "decider-log.jsonl",
+            recorder=recorder,  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr("nanomuse.agent.core.build_decider", fake_build)
+    monkeypatch.setattr("nanomuse.llm.factory.llm_ready", lambda *_a, **_k: True)
+    monkeypatch.setattr(
+        "nanomuse.llm.factory.create_llm",
+        lambda _slot, data_dir=None: strongs[data_dir],
+    )
+
+    for name, cfg, books, recorder, _backend, strong in apps:
+        agent, llm = make_agent(cfg, [LLMResponse(content="plain answer")])
+        agent.cost_recorder = recorder
+        result = await agent.run("do the hard thing")
+        assert result == f"{name} strong answer"
+        assert len(strong.calls) == 1 and len(llm.calls) == 0
+        classifier = [e for e in books.entries if e.task_id == "decider:task_difficulty"]
+        assert len(classifier) == 1, name
+        assert classifier[0].device_id == name
+    assert recording.installed() is None
