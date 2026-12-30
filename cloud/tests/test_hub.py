@@ -1052,6 +1052,7 @@ def test_a_kept_answer_replays_while_the_target_is_offline(client):
         if pc is not None:
             pc.__exit__(None, None, None)
 
+
 def test_a_retry_with_different_args_is_refused_not_replayed(client):
     """Recovery is bound to the original request: the same id re-sent as a retry
     with different arguments must be refused, never answered with the old result,
@@ -1073,6 +1074,7 @@ def test_a_retry_with_different_args_is_refused_not_replayed(client):
         phone.__exit__(None, None, None)
         pc.__exit__(None, None, None)
 
+
 def test_a_retry_while_the_first_call_is_still_running_fails_closed(client):
     """An in-flight call has no result to recover yet: a retry of it gets a clear
     failure, not a second dispatch, and the first call still answers normally."""
@@ -1090,6 +1092,7 @@ def test_a_retry_while_the_first_call_is_still_running_fails_closed(client):
     finally:
         phone.__exit__(None, None, None)
         pc.__exit__(None, None, None)
+
 
 def test_a_retry_after_the_caller_dropped_mid_call_does_not_run_it_again(client):
     """The caller drops while the target is still working, reconnects and retries

@@ -165,6 +165,7 @@ async def test_remember_records_the_per_run_model_not_the_configured_default(tmp
     (item,) = store.all()
     assert item.model == "per-run-override" and item.confidence == 0.9
 
+
 @pytest.mark.asyncio
 async def test_remember_rewrite_without_confidence_keeps_it_unknown(tmp_path: Path):
     store = MemoryStore(tmp_path / "m.db")
@@ -178,6 +179,7 @@ async def test_remember_rewrite_without_confidence_keeps_it_unknown(tmp_path: Pa
     # the new writer gave no confidence: unknown stays unknown, the replaced
     # line's 0.9 is not inherited
     assert item.confidence is None
+
 
 @pytest.mark.asyncio
 async def test_remember_keeps_a_twin_that_wins_on_confidence(
@@ -200,6 +202,7 @@ async def test_remember_keeps_a_twin_that_wins_on_confidence(
     (item,) = store.all()
     assert item.id == twin.id and item.model == "careful-model" and item.confidence == 0.95
     assert not store.history()
+
 
 @pytest.mark.asyncio
 async def test_remember_keeps_both_when_nothing_separates_them(

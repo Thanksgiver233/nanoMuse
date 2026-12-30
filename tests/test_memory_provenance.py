@@ -101,6 +101,7 @@ def test_a_rewrite_without_confidence_does_not_inherit_the_old_score(tmp_path: P
     assert again.after.model == "" and again.after.confidence is None
     store.close()
 
+
 def test_unknown_confidence_neither_wins_nor_loses() -> None:
     known = _item(confidence=0.4)
     unknown = _item(id="m_2", confidence=None)
@@ -241,6 +242,7 @@ def test_rewrite_and_restore_discard_stale_embeddings(tmp_path: Path) -> None:
     assert back is not None
     assert back.model == "gpt-6" and back.confidence == 0.9, "restore keeps provenance"
     assert store.vectors("embed-1") == {}, "the rewritten line's vector is discarded too"
+
 
 def test_an_edit_discards_the_old_texts_embedding(tmp_path: Path) -> None:
     from nanomuse.memory.store import content_hash
