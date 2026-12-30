@@ -454,7 +454,6 @@ class SquadStore:
         if level:
             detail += f", ceiling {level}"
         self._append_event(assignment_id, "enqueued", detail)
-        self._conn.commit()
         return self._require(assignment_id)
 
     def create_root(
@@ -473,7 +472,7 @@ class SquadStore:
         ceiling it was formed with); unnamed means no ceiling."""
         brief = self._check_fields(origin, mode, brief)
         level = _check_level(level)
-        return self._insert(
+        assignment = self._insert(
             assignment_id=assignment_id or "a_" + uuid.uuid4().hex[:12],
             parent_id=None,
             depth=0,
@@ -483,6 +482,8 @@ class SquadStore:
             brief=brief,
             level=level,
         )
+        self._conn.commit()
+        return assignment
 
     def enqueue(
         self,
@@ -500,9 +501,44 @@ class SquadStore:
         The child's level is composed here, at enqueue, from the
         parent's frozen level and the level the caller names (see
         :func:`compose_level`); what is stored never moves again.
+
+        The duplicate check, the per-root limit and the insert run in
+        one immediate transaction: a second connection enqueueing at
+        the same moment waits, then re-reads state that includes the
+        winner's row, so two identical briefs (or two assignments
+        past the root cap) cannot both slip through the gap between
+        check and insert.
         """
         brief = self._check_fields(origin, mode, brief)
         level = _check_level(level)
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            assignment = self._enqueue_locked(
+                parent_id=parent_id,
+                origin=origin,
+                brief=brief,
+                mode=mode,
+                role=role,
+                level=level,
+                assignment_id=assignment_id,
+            )
+        except BaseException:
+            self._conn.rollback()
+            raise
+        self._conn.commit()
+        return assignment
+
+    def _enqueue_locked(
+        self,
+        *,
+        parent_id: str,
+        origin: str,
+        brief: str,
+        mode: str,
+        role: str,
+        level: str,
+        assignment_id: str | None,
+    ) -> Assignment:
         parent = self.get(parent_id)
         if parent is None:
             raise EnqueueRefused(
