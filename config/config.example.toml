@@ -407,9 +407,7 @@ max_tool_calls = 0       # cap on one subtask's tool calls; 0 means no cap of th
 # Sentinel guard (docs/configuration.md)
 # ------------------------------------------------------------------------------
 [tool_bridge]
-enabled = false          # off by default; on shrinks the list the model carries on every call
-auto = false             # engage by context window instead of by hand; never engages today, the repo keeps no window data
-window_threshold = 0     # a known context window below this many tokens engages auto
+enabled = false          # off by default; set by hand, and shrinks the list the model carries
 
 # ------------------------------------------------------------------------------
 # The hub: this computer as one of the account's devices (docs/hub.md)
