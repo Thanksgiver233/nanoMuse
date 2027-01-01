@@ -104,7 +104,11 @@ class NanoMuseApp:
             cache_file=settings.contacts_cache,
         )
         self.skills = SkillLibrary(settings.skills, own_dir=settings.skills_dir)
-        self.audit = AuditLog(settings.audit_file, session_id=self.session_id)
+        self.audit = AuditLog(
+            settings.audit_file,
+            session_id=self.session_id,
+            signing=settings.sentinel.audit_signing,
+        )
         # The gatekeeper process, when [sentinel] gatekeeper is on: it holds the
         # audit signing key (read from the OS keychain by the child, never by
         # this process) and its own copy of the standing permissions, which live
