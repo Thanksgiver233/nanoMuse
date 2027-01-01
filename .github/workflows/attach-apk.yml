@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   macos-arm64:
-    runs-on: macos-latest
+    runs-on: macos-14
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -184,3 +184,4 @@ jobs:
           gh release upload v1.0.11 packages/* nanoMuse-1.0.11-arm64.apk nanoMuse-1.0.11-arm64.apk.sha256 --repo Thanksgiver233/nanoMuse --clobber
 
 # Retry 2 for macos-arm64: two earlier attempts queued until the platform cancelled them.
+# Retry 3 on macos-14 after four queued cancellations on macos-latest.
