@@ -83,7 +83,8 @@ An approval is a capability, not a mood. It is bound to a **grant key**: the too
 
 Everything you granted is listed under the avatar in the app (Permissions), each with its own revoke button; `DELETE /api/approvals/grants/{key}` and `DELETE /api/approvals` do the same from the API, and `nanomuse chat`'s `/forget-approvals` clears them in the console.
 
-A grant is bound to the configuration it was given under, as well as to its key. When the Sentinel or the gatekeeper records one, it stamps it with a fingerprint: a hash of the approval policy in the `[sentinel]` section (the mode, `always_ask_tools`, `always_allow_tools`, `deny_tools`, `egress_allowlist`, the rules and `taint_tracking`), never the configuration itself. While the policy stands, the grant settles calls as before. Change any of those fields and the grants given under the old policy stop settling and stop being listed, the skip is written to the log, and the call asks again. They are paused, not deleted: put the configuration back and they count again, and revoking one works whatever the configuration. Reordering one of the lists changes nothing, because a list only says what is in it; reordering the rules does, because the first matching rule wins. The audit file's path and the gatekeeper switch stay out of the fingerprint: one is a path, the other is how a decision travels, and the gatekeeper stamps grants in its own store from its own copy of the same settings, so nothing about the binding crosses the gatekeeper protocol. The fingerprint binds a grant to the policy, not to the tools or the model: a tool whose behaviour changes under the same name is not caught by it. Grants written before this binding existed carry no fingerprint and are not honoured: after an upgrade, a standing permission has to be given once more.
+A grant is bound to the configuration it was given under, as well as to its key. When the Sentinel or the gatekeeper records one, it stamps it with a fingerprint: a hash of the approval policy in the `[sentinel]` section (the mode, `always_ask_tools`, `always_allow_tools`, `deny_tools`, `egress_allowlist`, the rules and `taint_tracking`), never the configuration itself. While the policy stands, the grant settles calls as before. Change any of those fields and the grants given under the old policy stop settling, the skip is written to the log, and the call asks again. They are paused, not deleted: they stay in the Permissions list (and in `/permissions` in the console), marked paused, and each one can be revoked there while it is paused. Revoking deletes the grant outright, so putting the old configuration back afterwards does not bring it back; a paused grant you leave in place counts again if the configuration returns to what it was when the grant was given. Reordering one of the lists changes nothing, because a list only says what is in it; reordering the rules does, because the first matching rule wins. The audit file's path and the gatekeeper switch stay out of the fingerprint: one is a path, the other is how a decision travels, and the gatekeeper stamps grants in its own store from its own copy of the same settings. The fingerprint binds a grant to the policy, not to the tools or the model: a tool whose behaviour changes under the same name is not caught by it. Grants written before this binding existed carry no fingerprint and are not honoured: after an upgrade, a standing permission has to be given once more. On the first run after upgrading, every standing permission from before sits in the list marked paused. Nothing else about your setup changes: schedules, reminders and triggers are stored separately from approvals and keep firing on time. What changes is only what settles their calls. A scheduled run that relied on a standing permission now finds it paused, so a step that needs approval is refused in an unattended run (the rest of the run continues, and the result says what was skipped) and asked about again in a chat you are present in. Giving the permission once more, at the next prompt, stamps it with the current policy and settles later runs as before; revoking the paused entry instead removes it for good.
+
 
 In the app an unanswered card times out after `server.approval_timeout` seconds (default one hour) and counts as deny. The agent keeps accepting new messages while a card is waiting. Cards that were still pending when the server stopped are marked expired on restart; the run behind them is gone.
 
@@ -113,19 +114,41 @@ nanomuse audit --json         # raw lines
 nanomuse audit --verify       # check the hash chain
 ```
 
-Every entry since signing landed carries a hash-chain link (`seq`, `prev`,
-`entry_hash`, HMAC-SHA256 over the entry), so editing, deleting or reordering a
-line after the fact is found by `nanomuse audit --verify`. Lines written before
-signing have no hash fields and verify as unsigned. The signing key is never the
-vault key: it is injected, read from the OS keychain, or kept in its own
-`audit.key` file next to the log (mode 600 on POSIX; on Windows the file's
-access list is read instead, since Windows has no mode bits, and a file open
-to a broad group is refused). The
-chain is tamper-evident, not unforgeable: anyone who holds the device and the
-key can re-sign a whole chain. Key separation is what the
-[gatekeeper](#gatekeeper-opt-in) below is for: it holds a key of its own, in a
-process of its own, and signs a chain of its own; this chain keeps the key
-arrangements described above either way.
+Signing is opt-in and off by default. Set `audit_signing = true` under
+`[sentinel]` and every new entry carries a hash-chain link (`seq`, `prev`,
+`entry_hash`, HMAC-SHA256 over the entry), so editing, deleting or
+reordering a line after the fact is found by `nanomuse audit --verify`.
+With signing off, entries stay plain and no key is read or made. Lines
+written before signing, or while it was off, have no hash fields and verify
+as unsigned, and verification is not governed by the switch: a signed log
+is checked against its key whether signing is currently on or off, so
+turning it off never orphans an old chain. The signing key is never the
+vault key: it is injected, set through `NANOMUSE_AUDIT_KEY` (64 hex
+characters), read from the OS keychain, or kept in its own `audit.key`
+file next to the log (mode 600 on POSIX; on Windows the file's access list
+is read instead, since Windows has no mode bits, and a file open to a broad
+group is refused). Each log keeps the key source it started with: signed
+entries record it, keychain entries are named per log, and setting up a
+second data directory in the system keychain does not change how the first
+directory's log opens. A log signed before sources were recorded keeps
+working: its `audit.key` file wins, then its own keychain entry, then the
+old shared keychain entry. Verification never mints a key, and appending
+to a signed log whose key is missing is refused rather than minting a
+replacement: on a machine without the key it says so instead of failing
+every line.
+The exit code says which happened: 0 when the chain checks out, 1 when a
+line is corrupt or broken, and 2 when verification cannot start at all,
+such as a missing log or no usable key, which prints one clear error
+rather than a traceback or a clean report over zero entries. The chain is
+tamper-evident, not unforgeable: anyone who holds the device and the key
+can re-sign a whole chain, and this page says so out loud.
+
+Appends are coordinated when more than one instance or process writes to
+the same log: each append takes an exclusive lock on a sidecar lock file
+(`audit.jsonl.lock`, `flock` on POSIX and the C runtime's `locking` on
+Windows) and re-reads the chain tail under the lock before signing, so
+interleaved writers produce one chain that verifies instead of forking
+onto a stale tail. Key separation is what the [gatekeeper](#gatekeeper-opt-in) below is for: it holds a key of its own, in a process of its own, and signs a chain of its own; this chain keeps the key arrangements described above either way.
 
 The app's activity sheet (tap the avatar) reads the same file.
 
@@ -137,10 +160,17 @@ in the loop, and the in-process Sentinel stays in charge of everything else
 (prompts, execution, the audit log) either way.
 
 When it is on, the app spawns the gatekeeper as a child process at startup
-and stops it at shutdown. An app that asked for it does not start without
+and stops it at shutdown. In the packaged desktop runtime the child is the
+same executable re-entered through a hidden `gatekeeper-serve` subcommand,
+since the frozen executable is the CLI and has no `-m` option; a Python
+interpreter runs the module directly. An app that asked for it does not start without
 it: no key, a platform that cannot name its peer, or a child that will not
-start all stop startup rather than letting the agent run ungated. The key is
-handed over on a file descriptor at spawn on Linux and macOS; on Windows,
+start all stop startup rather than letting the agent run ungated. The web
+server follows the same rule: it refuses to open when the gatekeeper cannot
+start, and if the failure only lands after the server has opened its socket,
+`/api/health` reports `ok: false` with the reason instead of reporting
+healthy. The key is handed over on a file descriptor at spawn on Linux and
+macOS; on Windows,
 and in production generally, the child reads it from the OS keychain
 instead (service nanomuse-gatekeeper, account audit-signing, provisioned
 by `nanomuse gatekeeper-keygen`; on Windows that is Credential Manager,
@@ -162,7 +192,9 @@ conservatively:
 
 - Its deny is final. No local permission or prompt settles it.
 - A standing permission it holds settles a call the local policy would have
-  asked about. Both sides read the same approvals file, and when the person
+  asked about, unless the call carries a warning or the conversation is
+  tainted: a warned or tainted call always asks, on both sides. Both sides
+  read the same approvals file, and when the person
   gives a standing permission at the prompt, the Sentinel mirrors it to the
   gatekeeper (a new `grant` request) so its store can settle the next call.
 - Its ask makes the call ask even where the local policy would not; the

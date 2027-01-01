@@ -129,6 +129,10 @@ class HubClient:
         self.on_profile = on_profile
         self.on_sync = on_sync
         self.devices: list[dict[str, Any]] = []
+        # what the relay understands beyond the frames every version has
+        # (`welcome.server.features`, relay 0.31); empty while disconnected, so a
+        # stale list from a previous session is never trusted
+        self.features: list[str] = []
         self.connected = asyncio.Event()
         self.state = "stopped"
         self.state_detail = ""
@@ -251,6 +255,7 @@ class HubClient:
                 self._set_state("disconnected", str(exc))
             finally:
                 self.connected.clear()
+                self.features = []
                 self._fail_all("disconnected", "the hub connection dropped")
                 # the calls this session was carrying out can answer nobody now: the relay
                 # told their callers `device_offline` the moment the socket went. A side
@@ -325,6 +330,11 @@ class HubClient:
         kind = frame.get("type")
         if kind == "welcome":
             self.devices = list(frame.get("devices") or [])
+            server = frame.get("server")
+            features = server.get("features") if isinstance(server, dict) else None
+            self.features = (
+                [f for f in features if isinstance(f, str)] if isinstance(features, list) else []
+            )
             self.connected.set()
             self._set_state("connected", str(frame.get("device_id") or self.device_id))
             self._devices_changed()
@@ -437,15 +447,36 @@ class HubClient:
         ``retries`` re-sends the call with the *same* id when the connection drops
         before an answer arrives: a relay that kept the finished answer replays it
         instead of running the action again (docs/hub.md), so a retried call does not
-        become a second side effect. The total wait is still ``timeout``; a call that
-        times out or is refused is never retried, since the relay may still be
-        carrying it. The default (no retries) keeps the old behaviour exactly.
+        become a second side effect. A re-send is recovery only: the relay binds it
+        to the original request (same target, action and arguments, which a re-send
+        from here always carries) and, when it has no kept answer, refuses it with
+        ``result_unavailable`` rather than running the call again; a re-send that
+        does not match the original is refused with ``retry_mismatch``. Both reach
+        the caller as :class:`HubError` at once and are never re-sent. The re-send
+        goes out only when the relay the client reconnected to lists
+        ``result_replay`` in ``welcome.server.features``: an older relay does not
+        know the flag and would forward the call to the target a second time, so
+        against one the call fails with ``result_unavailable`` and an uncertain
+        outcome instead of being sent again. The total
+        wait is still ``timeout``; a call that times out or is refused is never
+        retried, since the relay may still be carrying it. The default (no retries)
+        keeps the old behaviour exactly.
         """
         call_id = call_id or uuid.uuid4().hex[:16]
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         attempts = 0
         while True:
+            if attempts > 0:
+                # A re-send is recovery only, and only a relay that lists
+                # `result_replay` treats it that way. Wait for the reconnect,
+                # then check what that relay announced in its welcome: an older
+                # relay would forward the call again, so fail closed with an
+                # uncertain outcome rather than run the action twice. The check
+                # sits right before the send, with no await between it and
+                # `_send` taking the socket, so the frame cannot slip onto a
+                # newer session whose welcome has not been read yet.
+                await self._wait_to_retry(deadline, timeout)
             p = _Pending(done=loop.create_future(), on_event=on_event)
             self._pending[call_id] = p
             try:
@@ -474,17 +505,6 @@ class HubClient:
                 if exc.code != "disconnected" or attempts >= retries:
                     raise
                 attempts += 1
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    raise HubError(
-                        "timeout", f"no answer from the device within {int(timeout)} s"
-                    ) from None
-                try:
-                    await asyncio.wait_for(self.connected.wait(), remaining)
-                except TimeoutError:
-                    raise HubError(
-                        "timeout", f"no answer from the device within {int(timeout)} s"
-                    ) from None
                 continue
             finally:
                 self._pending.pop(call_id, None)
@@ -495,17 +515,6 @@ class HubClient:
                 code = str(frame.get("code") or "error")
                 if code == "disconnected" and attempts < retries:
                     attempts += 1
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        raise HubError(
-                            "timeout", f"no answer from the device within {int(timeout)} s"
-                        )
-                    try:
-                        await asyncio.wait_for(self.connected.wait(), remaining)
-                    except TimeoutError:
-                        raise HubError(
-                            "timeout", f"no answer from the device within {int(timeout)} s"
-                        ) from None
                     continue
                 raise HubError(
                     code,
@@ -518,6 +527,31 @@ class HubClient:
                 )
             body = frame.get("body")
             return body if isinstance(body, dict) else {}
+
+    async def _wait_to_retry(self, deadline: float, timeout: float) -> None:
+        """Wait for the reconnect a re-send needs, then check the relay it landed on.
+
+        Raises ``timeout`` when the call's deadline passes first, and
+        ``result_unavailable`` when the reconnected relay does not list
+        ``result_replay``: it would forward the re-sent call to the target and run
+        the action a second time, so the outcome is reported as uncertain and
+        nothing is sent."""
+        loop = asyncio.get_running_loop()
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise HubError("timeout", f"no answer from the device within {int(timeout)} s")
+        try:
+            await asyncio.wait_for(self.connected.wait(), remaining)
+        except TimeoutError:
+            raise HubError(
+                "timeout", f"no answer from the device within {int(timeout)} s"
+            ) from None
+        if "result_replay" not in self.features:
+            raise HubError(
+                "result_unavailable",
+                "the outcome of the dropped call is uncertain: the relay does not "
+                "keep finished results (no result_replay), so the call was not sent again",
+            )
 
     async def request_devices(self) -> None:
         await self._send({"type": "devices"})

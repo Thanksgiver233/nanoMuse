@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import tempfile
@@ -14,16 +15,16 @@ from typing import Any
 from nanomuse import prompts
 from nanomuse.agent.context import fit_context
 from nanomuse.calendar import CalendarFeeds
-from nanomuse.config import Settings
+from nanomuse.config import LLMSettings, Settings
 from nanomuse.contacts import ContactBook
 from nanomuse.cost import recording as cost_recording
+from nanomuse.cost.recording import TaskCostRecorder
 from nanomuse.goals import GoalStore
 from nanomuse.llm import budget as task_budget
 from nanomuse.llm import session as llm_session
 from nanomuse.llm.base import BaseLLM
 from nanomuse.llm.decider import (
     DecideOutcome,
-    Decider,
     DecideRequest,
     ScoreAnswer,
     build_decider,
@@ -34,7 +35,7 @@ from nanomuse.logger import logger
 from nanomuse.memory import MemoryItem, MemoryStore
 from nanomuse.runtime import device
 from nanomuse.schema import AgentState, Attachment, Message, Role, ToolResult, new_id
-from nanomuse.sentinel import AuditLog, Sentinel
+from nanomuse.sentinel import AuditLog, Sentinel, SentinelContext
 from nanomuse.skills import SkillLibrary
 from nanomuse.tools.base import ToolCollection
 from nanomuse.tools.bridge import ToolBridge, build_tool_bridge
@@ -86,6 +87,9 @@ class MuseAgent:
         skills: SkillLibrary | None = None,
         session_file: Path | None = None,
         conversation_id: str | None = None,
+        cost_recorder: TaskCostRecorder | None = None,
+        parent_conversation_id: str | None = None,
+        inherited_sentinel_context: SentinelContext | None = None,
     ):
         self.settings = settings
         self.llm = llm
@@ -96,9 +100,13 @@ class MuseAgent:
         # The tool bridge's view of the collection, when [tool_bridge] turns
         # it on: the model's list is the view (a direct core plus find_tools
         # and use_tool), while self.tools stays the full collection every
-        # internal probe reads. Built once, here, so the list on every call
-        # of the conversation is the same bytes. None when off, and off is
-        # the default: nothing about the list or the dispatch changes.
+        # internal probe reads. The bridge object is built once, here, and
+        # follows the collection as it stands, so tools that join after
+        # this point (the MCP tools of the app's start step) are reachable
+        # through it and tools that leave are not; while the collection
+        # does not change, the list on every call of the conversation is
+        # the same bytes. None when off, and off is the default: nothing
+        # about the list or the dispatch changes.
         self._bridge: ToolBridge | None = build_tool_bridge(tools, sentinel, settings)
         self.memory = memory
         self.goals = goals
@@ -106,9 +114,21 @@ class MuseAgent:
         self.contacts = contacts
         self.skills = skills
         self.session_file = session_file
+        # The cost recorder of the app this agent belongs to, when the
+        # app built one.  It is the only recorder this agent feeds or
+        # is gated by; without one the agent falls back to the recorder
+        # installed in nanomuse.cost.recording, if any.
+        self.cost_recorder = cost_recorder
         # The conversation (thread) this agent is; approvals "for this conversation" are
         # bound to it and last as long as it does. Without one, each run stands alone.
         self.conversation_id = conversation_id
+        # A subtask's link back to the conversation that handed it out, with the
+        # Sentinel context snapshot taken there. Both go to the Sentinel at
+        # begin_task, so the subtask is judged with the parent conversation's
+        # taint, not as a fresh, clean conversation. Empty and None for an
+        # ordinary agent, which is every agent except a squad subtask.
+        self.parent_conversation_id = parent_conversation_id
+        self.inherited_sentinel_context = inherited_sentinel_context
         # The id model calls carry for a vendor that wants one per conversation (OpenCode Go):
         # the thread's, else one of this agent's own for as long as it lives.
         self.session_id = conversation_id or llm_session.new_fallback()
@@ -123,13 +143,12 @@ class MuseAgent:
         # before the next model call instead of waiting for the current run to finish.
         self.inbox: asyncio.Queue[str | Incoming] | None = None
         self._told_no_vision = False
-        # The decision layer for this agent, built from the [decider] settings on
-        # the first run that wants it; None until then and forever when disabled.
-        self._built_decider: Decider | None = None
-        # The escalated client for active decider routing: the [llm] slot with
-        # [decider] escalated_model in it, built once and kept under its model
-        # name (a None client under a name is a build that failed, kept so a run
-        # does not retry it). None until an active run first wants it.
+        # The escalated client for active decider routing: the run's selected
+        # provider slot with [decider] escalated_model in it, built once and
+        # kept under a hash of the whole slot, never the model name alone, so
+        # switching providers under the same model name rebuilds it (a None
+        # client under a slot is a build that failed, kept so a run does not
+        # retry it). None until an active run first wants it.
         self._built_escalated: tuple[str, BaseLLM | None] | None = None
         self.last_budget: dict[str, Any] = {}
         self._task_start = 0
@@ -467,27 +486,35 @@ class MuseAgent:
             or getattr(self.llm, "name", "")
         )
 
-    def _escalated_client(self, model: str) -> BaseLLM | None:
-        """The client for ``model`` on this agent's [llm] slot, built once.
+    def _escalated_client(self, selected: LLMSettings, model: str) -> BaseLLM | None:
+        """The client for ``model`` on the run's selected provider slot.
 
-        None when the slot cannot answer or the build fails; active
-        routing then routes nothing, which the caller logs.  Building
-        a client places no call, so building it before the decision
-        costs nothing when the score does not escalate.
+        ``selected`` is the slot the current client runs on, the same
+        slot scoring uses, so the stronger model goes to the provider
+        the person picked for this turn and not to the configured
+        default.  The cache key hashes the whole slot (provider,
+        endpoint, key and the rest), so switching providers under the
+        same model name builds a fresh client instead of reusing the
+        previous provider's; the hash is only ever compared, never
+        logged.  None when the slot cannot answer or the build fails;
+        active routing then routes nothing, which the caller logs.
+        Building a client places no call, so building it before the
+        decision costs nothing when the score does not escalate.
         """
-        if self._built_escalated is not None and self._built_escalated[0] == model:
+        slot = selected.model_copy(deep=True, update={"model": model})
+        key = hashlib.sha256(slot.model_dump_json().encode()).hexdigest()
+        if self._built_escalated is not None and self._built_escalated[0] == key:
             return self._built_escalated[1]
         client: BaseLLM | None = None
         try:
             from nanomuse.llm.factory import create_llm, llm_ready
 
-            slot = self.settings.llm.model_copy(update={"model": model})
             if llm_ready(slot, data_dir=self.settings.data_dir):
                 client = create_llm(slot, data_dir=self.settings.data_dir)
         except Exception:  # noqa: BLE001 - an unbuildable upgrade is no upgrade
             logger.exception("decider escalated client could not be built")
             client = None
-        self._built_escalated = (model, client)
+        self._built_escalated = (key, client)
         return client
 
     def _routing_plan(
@@ -507,6 +534,13 @@ class MuseAgent:
         threshold reaches the threshold itself, an escalated model is
         configured, it is not the model already running, and its
         client built.
+
+        ``acted`` here is not ``would_choose`` restated: that field
+        only compares the weighted score with the threshold, while
+        acting also needs the escalated-level mass (``p_escalate``)
+        to reach the threshold and a usable escalated client.  The
+        two can therefore differ in either direction, and shadow mode
+        logs ``would_choose`` with no ``acted`` at all.
         """
         cfg = self.settings.decider
         fields: dict[str, Any] = {"mode": cfg.mode, "acted": False, "model": current_model}
@@ -553,14 +587,21 @@ class MuseAgent:
         if not cfg.enabled:
             return None
         try:
-            if self._built_decider is None:
-                self._built_decider = build_decider(self.settings)
+            # A thread can switch providers between turns or for just one turn.
+            # Follow its current client, including the app's resolved model
+            # slot: scoring and the escalated model both use this selected
+            # provider, never the configured default behind it.
+            settings = self.settings
+            active = getattr(self.llm, "settings", None)
+            if isinstance(active, LLMSettings):
+                settings = settings.model_copy(update={"llm": active})
+            decider = build_decider(settings, recorder=self.cost_recorder)
             threshold = cfg.threshold
             active = cfg.mode == "active"
             current_model = self._run_model_name()
             escalated_model = cfg.escalated_model if active else ""
             escalated_client = (
-                self._escalated_client(escalated_model)
+                self._escalated_client(settings.llm, escalated_model)
                 if escalated_model and escalated_model != current_model
                 else None
             )
@@ -584,7 +625,7 @@ class MuseAgent:
                     )
                 return fields
 
-            outcome = await self._built_decider.decide(
+            outcome = await decider.decide(
                 "task_difficulty",
                 DecideRequest(
                     state=user_input[:2000],
@@ -619,13 +660,29 @@ class MuseAgent:
     ) -> str:
         if self.state == AgentState.RUNNING:
             raise RuntimeError("agent is already running")
-        # The cost gate's hard mode refuses here, before any work or spend;
-        # a no-op unless a recorder with a hard gate is installed.
-        cost_recording.preflight()
-        # Active decider routing may swap this run's client for the escalated
-        # one; swapped_from is the original client, restored in the finally
-        # below, after the cost entry has named the model that actually ran.
-        swapped_from = await self._decider_route(user_input)
+        # Reserve the agent before the first await below (the decider
+        # classification): a run that arrives while that call is awaited
+        # is refused by the check above, before it can reset this run's
+        # budget or request boundary. A failure before _run takes over
+        # hands the state back, so a refused or cancelled attempt leaves
+        # the agent as it was.
+        reserved_from = self.state
+        self.state = AgentState.RUNNING
+        try:
+            # The cost gate's hard mode refuses here, before any work or spend;
+            # a no-op unless this agent's recorder (or, for an agent built
+            # without one, the fallback recorder) has a hard gate.
+            if self.cost_recorder is not None:
+                self.cost_recorder.preflight()
+            else:
+                cost_recording.preflight()
+            # Active decider routing may swap this run's client for the escalated
+            # one; swapped_from is the original client, restored in the finally
+            # below, after the cost entry has named the model that actually ran.
+            swapped_from = await self._decider_route(user_input)
+        except BaseException:
+            self.state = reserved_from
+            raise
         try:
             token = task_budget.begin(self.settings.agent.budget, inherit=False)
             budget = task_budget.current()
@@ -665,16 +722,23 @@ class MuseAgent:
                         # the wrapper's label (the prompt adapter's is
                         # "prompt_tools"), never a model id, so it is only
                         # a last resort: pricing by it missed every real
-                        # model and recorded zero costs.
-                        cost_recording.record_finished_task(
-                            task_id=self.conversation_id or self.session_id,
-                            model=str(
-                                getattr(getattr(self.llm, "settings", None), "model", None)
-                                or self.settings.llm.model
-                                or getattr(self.llm, "name", "")
-                            ),
-                            snapshot=self.last_budget,
-                        )
+                        # model and recorded zero costs.  The snapshot's
+                        # per-model split is what the recorder prices when
+                        # nested calls ran on other models; this name is
+                        # the task's own model and the fallback for a
+                        # snapshot without a split.
+                        if self.cost_recorder is not None:
+                            self.cost_recorder.record_finished_task(
+                                task_id=self.conversation_id or self.session_id,
+                                model=self._run_model_name(),
+                                snapshot=self.last_budget,
+                            )
+                        else:
+                            cost_recording.record_finished_task(
+                                task_id=self.conversation_id or self.session_id,
+                                model=self._run_model_name(),
+                                snapshot=self.last_budget,
+                            )
                     except Exception:
                         logger.exception("cost ledger recording failed")
                     # a line in the audit log when a budget is in force or was reached; a task
@@ -720,8 +784,9 @@ class MuseAgent:
         ``schedule``, ``feed``, ``goal``, ``hub`` for the runs nobody typed), told to the
         relay with every call of the turn. Task-scoped approvals end when this call returns.
         """
-        if self.state == AgentState.RUNNING:
-            raise RuntimeError("agent is already running")
+        # run() reserved the agent before its first await, so the state is
+        # already RUNNING when this call is handed the run; the assignment
+        # is this run taking ownership, not a second check.
         self.state = AgentState.RUNNING
         self.turns += 1
         if language:
@@ -738,7 +803,11 @@ class MuseAgent:
         step = 0
         empty_replies = 0
         task_token = self.sentinel.begin_task(
-            purpose or user_input, conversation=self.conversation_id
+            purpose or user_input,
+            conversation=self.conversation_id,
+            parent_conversation=self.parent_conversation_id,
+            inherited_context=self.inherited_sentinel_context,
+            execution_llm=self.llm,
         )
         session_token = llm_session.enter(self.session_id)
         turn_token = llm_session.begin_turn(run, self.turns)

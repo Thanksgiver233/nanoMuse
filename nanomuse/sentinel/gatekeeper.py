@@ -676,6 +676,8 @@ class GatekeeperServer:
                 return self._decide(req_id, request)
             if op == "grant":
                 return self._grant(req_id, request)
+            if op == "revoke":
+                return self._revoke(req_id, request)
             if op == "verify":
                 return self._verify(req_id, request)
             return {"id": req_id, "error": f"unknown op {str(op)[:40]!r}"}
@@ -693,7 +695,10 @@ class GatekeeperServer:
         result = self.policy.evaluate(tool, args, assessment, tainted=tainted)
         decision, reasons = result.decision, list(result.reasons)
         scope: str | None = None
-        if decision == Decision.ASK:
+        # A standing permission settles only a plain ASK. A call that carries a
+        # warning, or one the taint rule marked, still asks: warnings and taint
+        # require approval on every call, as in the local Sentinel.
+        if decision == Decision.ASK and not assessment.warnings and not result.tainted_ask:
             key = grant_key(tool, assessment.target or assessment.egress_target)
             grant = self.grants.match(key, conversation)
             if grant is not None:
@@ -742,6 +747,20 @@ class GatekeeperServer:
         conversation = str(conversation)[:200] if conversation else None
         self.grants.add(tool, target, scope, conversation)
         return {"id": req_id, "ok": True, "stored": True, "key": grant_key(tool, target)}
+
+    def _revoke(self, req_id: Any, request: dict[str, Any]) -> dict[str, Any]:
+        """Take a standing permission back here too, paused or not.
+
+        The Sentinel mirrors every revocation (a ``key``, or ``null``
+        for all of them) so this store cannot settle a call on a grant
+        the person already revoked, and a paused grant revoked before
+        the old policy returns cannot revive here either."""
+        key = request.get("key")
+        if key is None:
+            self.grants.clear()
+            return {"id": req_id, "ok": True, "revoked": True}
+        revoked = self.grants.revoke(str(key)[:300])
+        return {"id": req_id, "ok": True, "revoked": revoked}
 
     def _verify(self, req_id: Any, request: dict[str, Any]) -> dict[str, Any]:
         entry = request.get("entry")
@@ -903,6 +922,14 @@ class GatekeeperClient:
         )
         return bool(response.get("stored"))
 
+    def revoke(self, key: str | None) -> bool:
+        """Hand a revocation to the gatekeeper, whose store settles its
+        decisions: one grant by ``key``, or every grant when ``key`` is
+        ``None``. Paused grants are revoked the same way, so restoring
+        the old policy cannot revive one the person took back."""
+        response = self._call({"id": f"revoke-{time.monotonic_ns()}", "op": "revoke", "key": key})
+        return bool(response.get("revoked"))
+
     def verify_entry(self, entry: dict[str, Any]) -> bool:
         response = self._call({"id": "verify", "op": "verify", "entry": entry})
         return bool(response.get("valid"))
@@ -936,6 +963,15 @@ class GatekeeperSentinel:
         )
 
 
+def _is_frozen() -> bool:
+    """True in the packaged desktop runtime, where ``sys.executable`` is the
+    frozen ``nanomuse`` executable rather than a Python interpreter. That
+    executable's entry point is the CLI, which has no ``-m`` option, so the
+    child is spawned through the hidden ``gatekeeper-serve`` subcommand
+    instead of ``-m nanomuse.sentinel.gatekeeper``."""
+    return bool(getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"))
+
+
 # ------------------------------------------------------------------ supervisor
 class GatekeeperSupervisor:
     """Spawn the gatekeeper, hand it the key on a file descriptor, watch it die.
@@ -952,6 +988,7 @@ class GatekeeperSupervisor:
         audit_path: Path,
         key_material: bytes | None,
         python: str = sys.executable,
+        frozen: bool | None = None,
     ):
         self.socket_path = Path(socket_path)
         self.settings = settings
@@ -959,10 +996,31 @@ class GatekeeperSupervisor:
         self.audit_path = Path(audit_path)
         self.key_material = key_material
         self._python = python
+        self._frozen = _is_frozen() if frozen is None else frozen
         self._proc: asyncio.subprocess.Process | None = None
         self._stderr: asyncio.Task[None] | None = None
         self.stderr_lines: list[str] = []
         self.started = False
+
+    def _spawn_args(self, settings_path: Path) -> list[str]:
+        """The child argv. A Python interpreter runs the module with ``-m``;
+        the packaged executable is the CLI itself, so it runs the hidden
+        ``gatekeeper-serve`` subcommand with the same flags after it."""
+        if self._frozen:
+            args = [self._python, "gatekeeper-serve"]
+        else:
+            args = [self._python, "-m", "nanomuse.sentinel.gatekeeper"]
+        args += [
+            "--socket",
+            str(self.socket_path),
+            "--settings",
+            str(settings_path),
+            "--audit",
+            str(self.audit_path),
+        ]
+        if self.grants_path is not None:
+            args += ["--grants", str(self.grants_path)]
+        return args
 
     async def start(self) -> None:
         if self.started:
@@ -982,19 +1040,7 @@ class GatekeeperSupervisor:
         settings_path.write_text(
             json.dumps(self.settings.model_dump(mode="json"), ensure_ascii=False), "utf-8"
         )
-        args = [
-            self._python,
-            "-m",
-            "nanomuse.sentinel.gatekeeper",
-            "--socket",
-            str(self.socket_path),
-            "--settings",
-            str(settings_path),
-            "--audit",
-            str(self.audit_path),
-        ]
-        if self.grants_path is not None:
-            args += ["--grants", str(self.grants_path)]
+        args = self._spawn_args(settings_path)
         pass_fds: tuple[int, ...] = ()
         read_fd: int | None = None
         write_fd: int | None = None

@@ -16,6 +16,7 @@ from typing import Annotated, Any
 import typer
 from pydantic import ValidationError
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.prompt import Prompt
 from rich.table import Table
 
@@ -287,7 +288,12 @@ async def _slash(cmd: str, muse) -> bool:  # noqa: ANN001
                 "session": "until restart",
                 "always": "always",
             }.get(g.scope, f"until {_local_time(g.to_dict()['expires_at'] or '')}")
-            console.print(f"  [cyan]{g.key}[/cyan]  {until}")
+            paused = (
+                "  [yellow]paused[/yellow] (the policy changed since it was given)"
+                if g.paused
+                else ""
+            )
+            console.print(f"  [cyan]{g.key}[/cyan]  {until}{paused}")
     elif name == "revoke":
         if muse.sentinel.revoke(arg.strip()):
             console.print(f"[dim]revoked {arg.strip()}[/dim]")
@@ -386,10 +392,20 @@ def serve(
             f"[red]server dependencies missing: {exc}[/red]  →  pip install 'nanomuse[server]'"
         )
         raise typer.Exit(1) from exc
+    from nanomuse.sentinel.gatekeeper import GatekeeperUnavailable
+
     try:
         _serve(settings, host=host, port=port, print_qr=not no_qr)
     except KeyboardInterrupt:  # pragma: no cover
         console.print("\n[yellow]stopped[/yellow]")
+    except GatekeeperUnavailable as exc:
+        console.print(
+            f"[red]✗[/red] the gatekeeper could not start, so nanoMuse will not run "
+            f"without it: {exc}\n"
+            "Provision its key with `nanomuse gatekeeper-keygen`, or turn "
+            "[sentinel] gatekeeper off."
+        )
+        raise typer.Exit(1) from exc
     except PermissionError as exc:
         console.print(
             f"[red]the data directory is not writable[/red] ({settings.data_dir}): {exc.strerror or exc}\n"
@@ -1405,7 +1421,26 @@ def audit(
 
     s = _settings(config)
     if verify:
-        report = AuditLog(s.audit_file).verify()
+        # Verification that cannot start (no log, no usable signing key, an
+        # unreadable path) is one clear line and exit 2, the same split the
+        # module entry point makes: 1 means the chain itself failed, 2 means
+        # it could not be checked at all. Never a traceback, and never a
+        # missing log reported as a clean check of zero entries.
+        if not s.audit_file.exists():
+            console.print(
+                f"[red]cannot verify: audit log not found:[/red] "
+                f"{rich_escape(str(s.audit_file))}\n"
+                "Check the data directory, or [bold]sentinel.audit_file[/bold] in config.toml."
+            )
+            raise typer.Exit(2)
+        try:
+            report = AuditLog(s.audit_file).verify()
+        except (RuntimeError, ValueError, OSError) as exc:
+            console.print(
+                f"[red]cannot verify audit log[/red] {rich_escape(str(s.audit_file))}: "
+                f"{rich_escape(str(exc))}"
+            )
+            raise typer.Exit(2) from exc
         console.print(
             f"checked={report.checked} unsigned={report.unsigned} "
             f"corrupt={len(report.corrupt)} broken={len(report.broken)} "
@@ -1618,6 +1653,21 @@ def gatekeeper_keygen() -> None:
     )
 
 
+@app.command(
+    "gatekeeper-serve",
+    hidden=True,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def gatekeeper_serve(ctx: typer.Context) -> None:
+    """Run the gatekeeper process. The supervisor spawns this in the packaged
+    desktop runtime, where the executable is this CLI and ``-m`` is not an
+    option it understands; the flags after the subcommand are the
+    gatekeeper's own."""
+    from nanomuse.sentinel.gatekeeper import main as gatekeeper_main
+
+    raise typer.Exit(gatekeeper_main(ctx.args))
+
+
 @app.command()
 def mcp(config: ConfigOpt = None) -> None:
     """Serve this computer's screen and hands over MCP on stdio (for the desktop app).
@@ -1730,7 +1780,9 @@ async def _doctor(settings: Settings, check_model: bool) -> None:
     )
     line(
         None,
-        f"sentinel: {settings.sentinel.mode} mode · taint tracking {'on' if settings.sentinel.taint_tracking else 'off'}",
+        f"sentinel: {settings.sentinel.mode} mode · taint tracking "
+        f"{'on' if settings.sentinel.taint_tracking else 'off'} · audit signing "
+        f"{'on' if settings.sentinel.audit_signing else 'off'}",
     )
     if app_ is not None and app_.memory is not None:
         emb = app_.embedder

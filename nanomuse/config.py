@@ -287,6 +287,11 @@ class SentinelSettings(BaseModel):
     )
     rules: list[SentinelRule] = Field(default_factory=list)
     audit_file: Path | None = None
+    # Sign each audit entry with a hash chain (docs/sentinel.md). Opt-in:
+    # off by default, entries stay plain and no signing key is read or made.
+    # Turning it off again does not orphan a signed log: verification checks
+    # signed entries either way.
+    audit_signing: bool = False
     # Enable taint tracking: once the agent has read private data, network egress to
     # non-allowlisted destinations requires approval.
     taint_tracking: bool = True
@@ -822,8 +827,9 @@ class DeciderSettings(BaseModel):
     empty decides on the ``[llm]`` slot as configured (the deployment's
     cheap tier); a name decides on the same slot with that model.
     ``escalated_model`` is the stronger model an active run escalates
-    to; empty leaves active mode with nothing to route to, so it logs
-    and routes nothing.  The layer never approves or refuses
+    to, on the provider slot selected for that turn, the same slot
+    scoring uses; empty leaves active mode with nothing to route to,
+    so it logs and routes nothing.  The layer never approves or refuses
     anything; that stays with the Sentinel.
     """
 
@@ -889,19 +895,11 @@ class ToolBridgeSettings(BaseModel):
     a bridged call costs the same as a direct one, plus one short
     listing of a schema when the model looks a tool up first.
 
-    ``auto`` is the second way on: the bridge turns itself on when
-    the chosen model's context window is known and below
-    ``window_threshold``.  Nothing in the repository today records a
-    model's window (the provider catalogue carries capabilities, not
-    windows), so the window is always unknown, auto never engages,
-    and the bridge stays off until either ``enabled`` is set or a
-    window source exists.  That is deliberate: a guessed window
-    would switch the bridge on and off on a fiction.
+    ``enabled`` is the only switch, and it is set by hand: there is
+    no mode that turns the bridge on by itself.
     """
 
     enabled: bool = False
-    auto: bool = False
-    window_threshold: int = Field(default=0, ge=0)
 
 
 class Settings(BaseModel):

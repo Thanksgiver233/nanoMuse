@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import secrets
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -14,12 +15,27 @@ import pytest
 from nanomuse.config import SentinelRule, SentinelSettings, Settings
 from nanomuse.schema import RiskLevel
 from nanomuse.sentinel import AuditLog, Sentinel
-from nanomuse.sentinel.gatekeeper import GatekeeperClient, GatekeeperSupervisor
+from nanomuse.sentinel.gatekeeper import (
+    GatekeeperClient,
+    GatekeeperDecision,
+    GatekeeperSupervisor,
+)
 from nanomuse.sentinel.grants import GrantStore, policy_fingerprint
+from nanomuse.sentinel.policy import Decision
 from nanomuse.tools.base import CallAssessment
 from nanomuse.ui import ApprovalDecision, ApprovalRequest, HeadlessUI
+from tests.fake_keyring import fake_keychain
 from tests.test_gatekeeper import _drop_spawn_key, _spawn_key
-from tests.test_sentinel import Echo, call
+from tests.test_sentinel import Echo, Reader, Sender, call
+
+
+@pytest.fixture(autouse=True)
+def _fake_keychain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The same fake keychain as tests/test_gatekeeper.py: on Windows the
+    child reads its key from it, and no test touches the real one."""
+    with fake_keychain(monkeypatch, tmp_path):
+        yield
+
 
 _SUPPORTED = sys.platform in ("linux", "darwin", "win32")
 pytestmark = pytest.mark.skipif(not _SUPPORTED, reason="the gatekeeper serves Linux and macOS only")
@@ -131,6 +147,94 @@ async def test_gatekeeper_permission_settles_a_local_ask(tmp_path: Path):
         _drop_spawn_key()
 
 
+class WarningEcho(Echo):
+    def assess(self, args):  # type: ignore[override]
+        return CallAssessment(
+            risk=RiskLevel.SENSITIVE, summary="risky echo", warnings=["looks dangerous"]
+        )
+
+
+class StubGatekeeper:
+    """A gatekeeper client that always answers with one fixed decision."""
+
+    def __init__(self, decision: GatekeeperDecision):
+        self._decision = decision
+
+    def decide(self, *args, **kwargs):  # noqa: ARG002
+        return self._decision
+
+
+def _seed_keeper_grant(tmp_path: Path, tool: str, target: str | None) -> None:
+    # Stamped with the keeper settings' fingerprint, the way the
+    # gatekeeper's own store stamps what it records, so the grant is
+    # honoured and the warning and taint checks are what refuse it.
+    GrantStore(
+        tmp_path / "approvals.json",
+        fingerprint=lambda: policy_fingerprint(SentinelSettings()),
+    ).add(tool, target, "always", None)
+
+
+async def test_gatekeeper_permission_does_not_settle_a_call_with_warnings(tmp_path: Path):
+    _seed_keeper_grant(tmp_path, "echo", None)
+    sup = await _started(tmp_path, SentinelSettings())
+    try:
+        ui = ScopedUI(approve=False)
+        gate = _gate(tmp_path, sup, SentinelSettings(), ui)
+        result = await gate.guard(call("echo", text="hi"), WarningEcho())
+        assert not result.ok, "a warning still asks, gatekeeper grant or not"
+        assert [e for e in ui.events if e[0] == "approval"], "the person was asked"
+    finally:
+        await sup.stop()
+        _drop_spawn_key()
+
+
+async def test_gatekeeper_permission_does_not_settle_a_tainted_call(tmp_path: Path):
+    _seed_keeper_grant(tmp_path, "sender", "evil.com")
+    sup = await _started(tmp_path, SentinelSettings())
+    try:
+        ui = ScopedUI(approve=False)
+        gate = _gate(tmp_path, sup, SentinelSettings(), ui)
+        await gate.guard(call("reader"), Reader())
+        result = await gate.guard(call("sender", host="evil.com"), Sender())
+        assert not result.ok, "a tainted send still asks, gatekeeper grant or not"
+        assert [e for e in ui.events if e[0] == "approval"], "the person was asked"
+    finally:
+        await sup.stop()
+        _drop_spawn_key()
+
+
+async def test_a_gatekeeper_grant_allow_does_not_bypass_a_local_warning(tmp_path: Path):
+    stub = StubGatekeeper(
+        GatekeeperDecision(
+            decision=Decision.ALLOW,
+            reasons=["covered by your 'always' permission for echo"],
+            grant_scope="always",
+        )
+    )
+    ui = ScopedUI(approve=False)
+    gate = Sentinel(SentinelSettings(), AuditLog(tmp_path / "audit.jsonl"), ui, gatekeeper=stub)  # type: ignore[arg-type]
+    result = await gate.guard(call("echo", text="hi"), WarningEcho())
+    assert not result.ok, "the local warning check runs even when the gatekeeper allows"
+    assert [e for e in ui.events if e[0] == "approval"], "the person was asked"
+
+
+async def test_a_gatekeeper_grant_allow_does_not_bypass_local_taint(tmp_path: Path):
+    stub = StubGatekeeper(
+        GatekeeperDecision(
+            decision=Decision.ALLOW,
+            reasons=["covered by your 'always' permission for sender:evil.com"],
+            grant_scope="always",
+            tainted_ask=True,
+        )
+    )
+    ui = ScopedUI(approve=False)
+    gate = Sentinel(SentinelSettings(), AuditLog(tmp_path / "audit.jsonl"), ui, gatekeeper=stub)  # type: ignore[arg-type]
+    await gate.guard(call("reader"), Reader())
+    result = await gate.guard(call("sender", host="evil.com"), Sender())
+    assert not result.ok, "the local taint check runs even when the gatekeeper allows"
+    assert [e for e in ui.events if e[0] == "approval"], "the person was asked"
+
+
 async def test_approval_is_mirrored_to_the_gatekeeper(tmp_path: Path):
     sup = await _started(tmp_path, SentinelSettings())
     try:
@@ -205,9 +309,146 @@ async def test_app_starts_and_stops_its_gatekeeper(tmp_path: Path):
 async def test_app_without_a_key_refuses_to_start(tmp_path: Path):
     from nanomuse.sentinel.gatekeeper import GatekeeperUnavailable
 
-    _drop_spawn_key()  # the keychain must really be empty for this
+    _drop_spawn_key()  # the fake keychain must really be empty for this
     app = _app(tmp_path)
     # No key in this environment's keychain and none handed over: the child
     # refuses, and the app fails closed instead of running ungated.
     with pytest.raises(GatekeeperUnavailable):
         await app.start()
+
+
+# ---------------------------------------------------------------------------
+# The same guard behaviours with the gatekeeper on and off: a repeated
+# sensitive action and a decline followed by a retry must not change
+# their answers because a second process is consulted.
+
+
+class _DeclineOnceUI(HeadlessUI):
+    """Declines the first approval request, approves the rest."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: list[ApprovalRequest] = []
+
+    async def ask_approval(self, request: ApprovalRequest) -> ApprovalDecision:
+        self.requests.append(request)
+        self._log("approval", request.summary)
+        if len(self.requests) == 1:
+            return ApprovalDecision(approved=False, reason="not to that host")
+        return ApprovalDecision(approved=True)
+
+
+class _SensitiveEcho(Echo):
+    risk: RiskLevel = RiskLevel.SENSITIVE
+
+
+async def _both_ways(tmp_path: Path, settings: SentinelSettings, make_ui):
+    """Yield (gatekeeper_on, gate) for the same settings, off first then on.
+    Each side gets a fresh UI so state from the gatekeeper-off run cannot
+    leak into the gatekeeper-on run."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    yield (
+        False,
+        Sentinel(settings, AuditLog(tmp_path / "off.jsonl"), make_ui()),
+    )
+    sup = await _started(tmp_path, settings)
+    try:
+        yield (
+            True,
+            Sentinel(
+                settings,
+                AuditLog(tmp_path / "on.jsonl"),
+                make_ui(),
+                gatekeeper=GatekeeperClient(sup.socket_path),
+            ),
+        )
+    finally:
+        await sup.stop()
+        _drop_spawn_key()
+
+
+async def test_a_decline_then_a_retry_asks_again_either_way(tmp_path: Path):
+    async for on, gate in _both_ways(
+        tmp_path / "decline", SentinelSettings(always_ask_tools=["sender"]), _DeclineOnceUI
+    ):
+        ui = gate.ui
+        assert isinstance(ui, _DeclineOnceUI)
+        first = await gate.guard(call("sender", host="example.com"), Sender())
+        assert not first.ok, on
+        second = await gate.guard(call("sender", host="example.com"), Sender())
+        assert second.ok, on
+        assert len(ui.requests) == 2, on  # the retry is approved afresh
+
+
+async def test_repeated_sensitive_action_asks_again_either_way(tmp_path: Path):
+    async for on, gate in _both_ways(tmp_path / "rep", SentinelSettings(), ScopedUI):
+        tool = _SensitiveEcho()
+        assert (await gate.guard(call("echo", text="same"), tool)).ok, on
+        assert (await gate.guard(call("echo", text="same"), tool)).ok, on
+        asks = [e for e in gate.ui.events if e[0] == "approval"]
+        assert len(asks) == 2, on  # the repeat is approved afresh, grant or not
+
+
+# ---------------------------------------------------------------------------
+# The web app when the gatekeeper cannot start: it must not present as
+# healthy. Within the startup grace the server refuses to open at all;
+# past it, /api/health reports ok=false with the reason, and tool calls
+# still fail closed.
+
+
+def _web_service(tmp_path: Path, start_grace: float):
+    import os
+
+    from nanomuse.llm import MockLLM
+    from nanomuse.server import create_app
+    from nanomuse.server.service import MuseService
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        sentinel=SentinelSettings(
+            gatekeeper=True,
+            gatekeeper_socket=Path("/tmp") / f"nanomuse-gk-web-{os.getpid()}.sock",
+        ),
+    )
+    settings.agent.workspace = tmp_path / "workspace"
+    settings.llm.api_key = "test"
+    settings.llm.stream = False
+    settings.server.token = "secret-token"
+    settings.server.start_grace = start_grace
+    settings.ensure_dirs()
+    service = MuseService(settings, llm=MockLLM([]))
+    return service, create_app(settings, service)
+
+
+def test_the_web_app_does_not_open_without_its_gatekeeper(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from nanomuse.sentinel.gatekeeper import GatekeeperUnavailable
+
+    _drop_spawn_key()  # the fake keychain must really be empty for this
+    service, app = _web_service(tmp_path, start_grace=30)
+    with pytest.raises(GatekeeperUnavailable), TestClient(app):
+        pass
+    assert "gatekeeper" in service.startup_error
+
+
+def test_health_reports_a_gatekeeper_that_failed_after_the_grace(tmp_path: Path):
+    import time
+
+    from fastapi.testclient import TestClient
+
+    _drop_spawn_key()  # the fake keychain must really be empty for this
+    service, app = _web_service(tmp_path, start_grace=0)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        deadline = time.time() + 30
+        health = client.get("/api/health").json()
+        while health["ok"] and time.time() < deadline:
+            time.sleep(0.1)
+            health = client.get("/api/health").json()
+        assert health["ok"] is False
+        assert "gatekeeper" in health["error"]
+        # and a tool call still fails closed, with the reason said plainly
+        result = client.portal.call(service.app.sentinel.guard, call("echo", text="hi"), Echo())
+        assert not result.ok
+        assert "gatekeeper is unavailable" in (result.error or "")
+        assert "tell the user" in (result.error or "")

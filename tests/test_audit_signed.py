@@ -1,18 +1,24 @@
 """The audit log's hash chain: tampering, deletion and reordering are found.
 
-Entries written before signing carry no hash fields and verify as ``unsigned``;
-entries written with a key verify through :meth:`AuditLog.verify`. The signing key
-is injected in most tests, so no keychain or key file is involved; the key-file
-tests block the keychain import and the environment variable explicitly.
+Signing is opt-in: a plain ``AuditLog`` writes plain entries and touches no key,
+and only ``signing=True`` (or an injected signer, or ``[sentinel]
+audit_signing`` in the app) signs. Entries written before signing, or while it
+was off, carry no hash fields and verify as ``unsigned``; entries written with a
+key verify through :meth:`AuditLog.verify` whatever the switch says now. The
+signing key is injected in most tests, so no keychain or key file is involved;
+the key-file tests block the keychain import and the environment variable
+explicitly, and the keychain tests use a fake keychain, never the real one.
 """
 
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import stat
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -183,7 +189,7 @@ def test_the_default_key_is_its_own_file_not_the_vault_key(
     _no_keychain(monkeypatch)
     vault_key = tmp_path / "vault.key"
     vault_key.write_bytes(b"vault-secret")
-    log = AuditLog(tmp_path / "audit.jsonl")
+    log = AuditLog(tmp_path / "audit.jsonl", signing=True)
     log.record("tool_call", tool="shell")
     key_file = tmp_path / "audit.key"
     assert key_file.exists()
@@ -206,7 +212,7 @@ def test_a_key_file_readable_by_others_is_refused(
     key_file = tmp_path / "audit.key"
     key_file.write_text(KEY.hex(), encoding="utf-8")
     os.chmod(key_file, 0o644)
-    log = AuditLog(tmp_path / "audit.jsonl")
+    log = AuditLog(tmp_path / "audit.jsonl", signing=True)
     with pytest.raises(PermissionError, match="readable by others"):
         log.record("tool_call", tool="shell")
 
@@ -220,7 +226,7 @@ def test_a_key_file_with_mode_0666_is_refused(
     key_file = tmp_path / "audit.key"
     key_file.write_text(KEY.hex(), encoding="utf-8")
     os.chmod(key_file, 0o666)
-    log = AuditLog(tmp_path / "audit.jsonl")
+    log = AuditLog(tmp_path / "audit.jsonl", signing=True)
     with pytest.raises(PermissionError, match="readable by others"):
         log.record("tool_call", tool="shell")
 
@@ -247,7 +253,7 @@ def test_a_key_file_with_loose_mode_bits_is_accepted_on_windows_when_the_acl_is_
     key_file = tmp_path / "audit.key"
     key_file.write_text(KEY.hex(), encoding="utf-8")
     os.chmod(key_file, 0o666)
-    log = AuditLog(tmp_path / "audit.jsonl")
+    log = AuditLog(tmp_path / "audit.jsonl", signing=True)
     log.record("tool_call", tool="shell")
     assert log.key_source == "file"
     assert AuditLog(tmp_path / "audit.jsonl").verify().ok
@@ -261,16 +267,41 @@ def test_a_key_file_with_a_broad_acl_is_refused_on_windows(
     key_file = tmp_path / "audit.key"
     key_file.write_text(KEY.hex(), encoding="utf-8")
     os.chmod(key_file, 0o666)
-    log = AuditLog(tmp_path / "audit.jsonl")
+    log = AuditLog(tmp_path / "audit.jsonl", signing=True)
     with pytest.raises(PermissionError, match="readable by others"):
         log.record("tool_call", tool="shell")
+
+
+def test_an_existing_key_file_wins_over_minting_a_keychain_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """keyring ships with the runtime now; an install that signed its chain
+    with the key file must keep that key instead of minting a fresh keychain
+    key that would break verification of the lines already written."""
+    import types
+
+    monkeypatch.delenv("NANOMUSE_AUDIT_KEY", raising=False)
+    minted: list[str] = []
+    fake = types.ModuleType("keyring")
+    fake.get_password = lambda service, account: None  # type: ignore[attr-defined]
+    fake.set_password = lambda service, account, value: minted.append(value)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "keyring", fake)
+    key_file = tmp_path / "audit.key"
+    key_file.write_text(KEY.hex(), encoding="utf-8")
+    if sys.platform != "win32":
+        os.chmod(key_file, 0o600)
+    log = AuditLog(tmp_path / "audit.jsonl", signing=True)
+    log.record("tool_call", tool="shell")
+    assert log.key_source == "file"
+    assert minted == []
+    assert AuditLog(tmp_path / "audit.jsonl").verify().ok
 
 
 def test_the_environment_key_is_used_when_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("NANOMUSE_AUDIT_KEY", KEY.hex())
-    log = AuditLog(tmp_path / "audit.jsonl")
+    log = AuditLog(tmp_path / "audit.jsonl", signing=True)
     log.record("tool_call", tool="shell")
     assert log.key_source == "env"
     assert log.verify().ok
@@ -281,7 +312,7 @@ def test_a_malformed_environment_key_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("NANOMUSE_AUDIT_KEY", "not hex")
-    log = AuditLog(tmp_path / "audit.jsonl")
+    log = AuditLog(tmp_path / "audit.jsonl", signing=True)
     with pytest.raises(ValueError, match="64 hex"):
         log.record("tool_call", tool="shell")
 
@@ -293,12 +324,91 @@ def test_an_injected_signer_touches_no_key_file(tmp_path: Path) -> None:
     assert log.verify().ok
 
 
+def test_two_instances_interleaved_appends_verify(tmp_path: Path) -> None:
+    # Regression test for the forked chain: two AuditLog objects over one file
+    # each cached the chain tail on first use, so the second append from either
+    # one chained onto a stale tail and the interleaved file failed verify.
+    # The writers share nothing but the file and the key, the way two
+    # processes would, so this also pins the cross-process contract at the
+    # instance level.
+    path = tmp_path / "audit.jsonl"
+    first = AuditLog(path, signer=HmacSigner(KEY))
+    second = AuditLog(path, signer=HmacSigner(KEY))
+    writers = [first, second]
+    for round_ in range(10):
+        for writer in writers:
+            writer.record("tool_call", tool="shell", summary=f"round {round_}")
+    report = AuditLog(path, signer=HmacSigner(KEY)).verify()
+    assert report.ok, report.broken
+    assert report.checked == 20
+    assert report.last_seq == 20
+    seqs = [json.loads(line)["seq"] for line in _lines(path)]
+    assert seqs == list(range(1, 21))
+
+
+def _process_writer(path: str, label: str, count: int, barrier: Any) -> None:
+    # A separate process has no shared memory with its sibling: the AuditLog
+    # here is built fresh from the path and the key, and the only coordination
+    # available to it is through the file itself. Each writer primes the chain
+    # with one entry, meets at the barrier, then appends the rest, so both
+    # writers hold chain state from before the interleaving on broken code.
+    log = AuditLog(Path(path), signer=HmacSigner(KEY))
+    log.record("tool_call", tool="shell", summary=f"{label} prime")
+    barrier.wait(timeout=60)
+    for i in range(count):
+        log.record("tool_call", tool="shell", summary=f"{label} {i}")
+
+
+def test_two_processes_interleaved_appends_verify(tmp_path: Path) -> None:
+    # The process-level half of the fork regression: two real processes
+    # appending to one file. Multiprocessing is used rather than two
+    # instances in threads because threads still share the interpreter, and
+    # a lock that only worked in-process (a module-level threading lock, say)
+    # would pass a thread test and still fork the chain across processes.
+    path = tmp_path / "audit.jsonl"
+    methods = multiprocessing.get_all_start_methods()
+    # Darwin defaults to spawn for a reason: forking a process that has
+    # loaded the Security framework (keyring) and started threads can
+    # deadlock in the child before it writes anything.
+    method = "spawn" if sys.platform == "darwin" or "fork" not in methods else "fork"
+    context = multiprocessing.get_context(method)
+    barrier = context.Barrier(2)
+    per_writer = 15
+    processes = [
+        context.Process(
+            target=_process_writer, args=(str(path), label, per_writer, barrier), daemon=True
+        )
+        for label in ("one", "two")
+    ]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(timeout=120)
+    try:
+        assert all(process.exitcode == 0 for process in processes)
+        report = AuditLog(path, signer=HmacSigner(KEY)).verify()
+        total = 2 * (per_writer + 1)
+        assert report.ok, report.broken
+        assert report.checked == total
+        assert report.last_seq == total
+        seqs = [json.loads(line)["seq"] for line in _lines(path)]
+        assert seqs == list(range(1, total + 1))
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=10)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=10)
+
+
 def test_the_verify_command_reports_ok_and_broken(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The command resolves the key itself (here from the environment), like a real run.
     monkeypatch.setenv("NANOMUSE_AUDIT_KEY", KEY.hex())
-    log = AuditLog(tmp_path / "audit.jsonl")
+    log = AuditLog(tmp_path / "audit.jsonl", signing=True)
     _write(log, 2)
     assert _main(["--verify", str(tmp_path / "audit.jsonl")]) == 0
     out = capsys.readouterr().out
@@ -310,3 +420,244 @@ def test_the_verify_command_reports_ok_and_broken(
     _rewrite(tmp_path / "audit.jsonl", lines)
     assert _main(["--verify", str(tmp_path / "audit.jsonl")]) == 1
     assert "broken" in capsys.readouterr().out
+
+
+def test_appending_to_a_large_existing_log_chains_onto_its_tail(tmp_path: Path) -> None:
+    path = tmp_path / "audit.jsonl"
+    log = AuditLog(path, signer=HmacSigner(KEY))
+    _write(log, 3000)
+    assert path.stat().st_size > 65536 * 4  # several tail-scan blocks
+
+    # A damaged line and an unsigned line at the tail do not move the chain.
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write("not json at all\n")
+        fh.write(json.dumps({"event": "legacy", "summary": "before signing"}) + "\n")
+
+    reopened = AuditLog(path, signer=HmacSigner(KEY))
+    entry = reopened.record("tool_call", tool="shell", summary="after the large log")
+    assert entry["seq"] == 3001
+    lines = _lines(path)
+    last_signed_before = json.loads(lines[2999])
+    assert entry["prev"] == last_signed_before["entry_hash"]
+    report = reopened.verify()
+    assert report.checked == 3001
+    assert report.last_seq == 3001
+
+
+def test_module_verify_names_a_missing_log(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "audit.jsonl"
+    assert _main(["--verify", str(missing)]) == 2
+    out = capsys.readouterr().out
+    assert "not found" in out and str(missing) in out
+
+
+class _FakeKeyring:
+    """An in-memory stand-in for the OS keychain: tests never touch the real one."""
+
+    def __init__(self) -> None:
+        self.store: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service: str, account: str) -> str | None:
+        return self.store.get((service, account))
+
+    def set_password(self, service: str, account: str, value: str) -> None:
+        self.store[(service, account)] = value
+
+
+def _fake_keychain(monkeypatch: pytest.MonkeyPatch) -> _FakeKeyring:
+    monkeypatch.delenv("NANOMUSE_AUDIT_KEY", raising=False)
+    fake = _FakeKeyring()
+    monkeypatch.setitem(sys.modules, "keyring", fake)
+    return fake
+
+
+def _legacy_signed_log(path: Path, key: bytes) -> None:
+    """A log signed before key sources were recorded: hash fields, no source."""
+    from nanomuse.sentinel.audit import _canonical
+
+    entry: dict[str, Any] = {
+        "ts": "2026-01-01T00:00:00.000+00:00",
+        "event": "tool_call",
+        "tool": "shell",
+        "seq": 1,
+        "prev": "0" * 64,
+        "key_id": "1",
+    }
+    entry["entry_hash"] = HmacSigner(key).sign(_canonical(entry))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+
+
+def test_signing_is_off_by_default_and_touches_no_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nanomuse.config import SentinelSettings
+
+    assert SentinelSettings().audit_signing is False
+    fake = _fake_keychain(monkeypatch)
+    log = AuditLog(tmp_path / "audit.jsonl")
+    entry = log.record("tool_call", tool="shell")
+    assert "entry_hash" not in entry and "seq" not in entry
+    assert not (tmp_path / "audit.key").exists()
+    assert fake.store == {}
+    report = log.verify()
+    assert report.ok and report.checked == 0 and report.unsigned == 1
+
+
+def test_turning_signing_off_and_on_keeps_one_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _no_keychain(monkeypatch)
+    path = tmp_path / "audit.jsonl"
+    signed_entries = _write(AuditLog(path, signing=True), 2)
+    plain = AuditLog(path).record("tool_call", tool="shell", summary="while off")
+    assert "entry_hash" not in plain
+    # Verification ignores the switch: the signed entries still check out.
+    report = AuditLog(path).verify()
+    assert report.ok and report.checked == 2 and report.unsigned == 1
+    resumed = AuditLog(path, signing=True).record("tool_call", tool="shell")
+    assert resumed["seq"] == 3
+    assert resumed["prev"] == signed_entries[-1]["entry_hash"]
+    assert AuditLog(path).verify().ok
+
+
+def test_a_second_data_directory_in_the_keychain_does_not_change_the_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The reported failure: the first directory signed with its audit.key
+    # file, the second was set up in the system keychain, and afterwards
+    # the first directory's log opened against the keychain key and failed
+    # verification. Each log keeps the source it started with.
+    first_dir, second_dir = tmp_path / "first", tmp_path / "second"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    _no_keychain(monkeypatch)
+    first = AuditLog(first_dir / "audit.jsonl", signing=True)
+    first.record("tool_call", tool="shell")
+    assert first.key_source == "file"
+    assert AuditLog(first_dir / "audit.jsonl").verify().ok
+
+    fake = _fake_keychain(monkeypatch)
+    second = AuditLog(second_dir / "audit.jsonl", signing=True)
+    second.record("tool_call", tool="shell")
+    assert second.key_source == "keyring"
+
+    reopened = AuditLog(first_dir / "audit.jsonl")
+    report = reopened.verify()
+    assert report.ok, report.broken
+    assert reopened.key_source == "file"
+    appended = AuditLog(first_dir / "audit.jsonl", signing=True)
+    appended.record("tool_call", tool="shell")
+    assert appended.key_source == "file"
+    assert AuditLog(first_dir / "audit.jsonl").verify().ok
+    assert AuditLog(second_dir / "audit.jsonl").verify().ok
+    assert len(fake.store) == 1  # only the second directory's own entry
+
+
+def test_two_keychain_directories_get_separate_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _fake_keychain(monkeypatch)
+    entries = []
+    for name in ("first", "second"):
+        directory = tmp_path / name
+        directory.mkdir()
+        log = AuditLog(directory / "audit.jsonl", signing=True)
+        entries.append(log.record("tool_call", tool="shell"))
+        assert log.key_source == "keyring"
+    accounts = {entry["key_account"] for entry in entries}
+    assert len(accounts) == 2
+    assert "audit-signing-key" not in accounts  # never the old shared account
+    assert len(fake.store) == 2
+    for name in ("first", "second"):
+        assert AuditLog(tmp_path / name / "audit.jsonl").verify().ok
+
+
+def test_a_legacy_log_on_the_shared_keychain_entry_still_verifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _fake_keychain(monkeypatch)
+    fake.store[("nanoMuse", "audit-signing-key")] = KEY.hex()
+    legacy_dir = tmp_path / "legacy"
+    _legacy_signed_log(legacy_dir / "audit.jsonl", KEY)
+    log = AuditLog(legacy_dir / "audit.jsonl")
+    assert log.verify().ok
+    assert log.key_source == "keyring"
+    assert log.key_account == "audit-signing-key"
+    # Appending keeps the recorded source, now written into the new entry.
+    appended = AuditLog(legacy_dir / "audit.jsonl", signing=True)
+    entry = appended.record("tool_call", tool="shell")
+    assert entry["key_source"] == "keyring"
+    assert entry["key_account"] == "audit-signing-key"
+    assert AuditLog(legacy_dir / "audit.jsonl").verify().ok
+    # A fresh directory does not adopt the shared entry.
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    fresh = AuditLog(fresh_dir / "audit.jsonl", signing=True)
+    fresh_entry = fresh.record("tool_call", tool="shell")
+    assert fresh_entry["key_account"] != "audit-signing-key"
+    assert AuditLog(legacy_dir / "audit.jsonl").verify().ok
+    assert AuditLog(fresh_dir / "audit.jsonl").verify().ok
+
+
+def test_a_legacy_log_prefers_its_key_file_over_the_keychain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _fake_keychain(monkeypatch)
+    fake.store[("nanoMuse", "audit-signing-key")] = OTHER_KEY.hex()
+    _legacy_signed_log(tmp_path / "audit.jsonl", KEY)
+    key_file = tmp_path / "audit.key"
+    key_file.write_text(KEY.hex(), encoding="utf-8")
+    os.chmod(key_file, 0o600)
+    log = AuditLog(tmp_path / "audit.jsonl")
+    assert log.verify().ok
+    assert log.key_source == "file"
+
+
+def test_a_missing_recorded_key_is_reported_not_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _no_keychain(monkeypatch)
+    log = AuditLog(tmp_path / "audit.jsonl", signing=True)
+    log.record("tool_call", tool="shell")
+    assert log.key_source == "file"
+    (tmp_path / "audit.key").unlink()
+    fake = _fake_keychain(monkeypatch)
+    with pytest.raises(RuntimeError, match="no audit signing key"):
+        AuditLog(tmp_path / "audit.jsonl").verify()
+    with pytest.raises(RuntimeError, match="refusing to mint a replacement"):
+        AuditLog(tmp_path / "audit.jsonl", signing=True).record("tool_call", tool="shell")
+    assert not (tmp_path / "audit.key").exists()
+    assert fake.store == {}
+
+
+def test_a_moved_keychain_log_keeps_its_recorded_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_keychain(monkeypatch)
+    first_dir, moved_dir = tmp_path / "first", tmp_path / "moved"
+    first_dir.mkdir()
+    moved_dir.mkdir()
+    AuditLog(first_dir / "audit.jsonl", signing=True).record("tool_call", tool="shell")
+    (first_dir / "audit.jsonl").rename(moved_dir / "audit.jsonl")
+    moved = AuditLog(moved_dir / "audit.jsonl")
+    assert moved.verify().ok
+    appended = AuditLog(moved_dir / "audit.jsonl", signing=True)
+    appended.record("tool_call", tool="shell")
+    assert AuditLog(moved_dir / "audit.jsonl").verify().ok
+
+
+def test_an_environment_signed_log_does_not_fall_back_to_another_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NANOMUSE_AUDIT_KEY", KEY.hex())
+    log = AuditLog(tmp_path / "audit.jsonl", signing=True)
+    log.record("tool_call", tool="shell")
+    assert log.key_source == "env"
+    fake = _fake_keychain(monkeypatch)
+    with pytest.raises(RuntimeError, match="no audit signing key"):
+        AuditLog(tmp_path / "audit.jsonl").verify()
+    assert not (tmp_path / "audit.key").exists()
+    assert fake.store == {}

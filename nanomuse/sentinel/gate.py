@@ -16,9 +16,9 @@ import json
 import time
 import uuid
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nanomuse.config import SentinelSettings
 from nanomuse.logger import logger
@@ -36,6 +36,9 @@ from nanomuse.sentinel.policy import Decision, Policy, PolicyResult
 from nanomuse.tools.base import BaseTool, CallAssessment, safe_execute
 from nanomuse.ui import UI, ApprovalRequest
 from nanomuse.vault import PLACEHOLDER_RE, CredentialVault
+
+if TYPE_CHECKING:
+    from nanomuse.llm.base import BaseLLM
 
 
 def _note(kind: str, data: dict[str, Any]) -> None:
@@ -60,15 +63,46 @@ def _settled_by(verdict: Any) -> str:
 class TaskContext:
     """The agent run a tool call belongs to: gives approvals a purpose, and the
     conversation the run is part of gives them their middle scope. A run outside any
-    conversation (``nanomuse run``, a scheduled job) stands in for one itself."""
+    conversation (``nanomuse run``, a scheduled job) stands in for one itself.
+
+    ``parent_conversation`` names the conversation a subtask was handed out
+    from, when it has one. It is a taint link only: the Sentinel consults the
+    parent conversation's taint when it judges the subtask's calls, so a
+    subtask cannot be cleaner than the conversation that handed it private
+    work. Grants are not inherited through it: an approval given for the
+    parent conversation does not cover the subtask, which asks on its own.
+
+    ``execution_llm`` is the client the run actually runs on, a per-run
+    override included, so a tool that records who wrote something names that
+    model and not a configured default."""
 
     id: str
     purpose: str = ""
     conversation: str = ""
+    parent_conversation: str = ""
+    execution_llm: BaseLLM | None = field(default=None, repr=False, compare=False)
 
     @property
     def conversation_id(self) -> str:
         return self.conversation or self.id
+
+
+@dataclass(frozen=True)
+class SentinelContext:
+    """A snapshot of one conversation's Sentinel context, taken so a subtask
+    can carry it: the conversation it was taken from and the set of
+    conversations tainted at that moment. A subtask built with this snapshot
+    inherits the taint of the conversation named here (see
+    :meth:`Sentinel.inherit_context` and :meth:`Sentinel.begin_task`)."""
+
+    conversation: str = ""
+    tainted_conversations: frozenset[str] = frozenset()
+
+    @property
+    def tainted(self) -> bool:
+        """Whether the conversation this snapshot was taken from had read
+        private data when the snapshot was taken."""
+        return self.conversation in self.tainted_conversations
 
 
 _current_task: ContextVar[TaskContext | None] = ContextVar("nanomuse_task", default=None)
@@ -117,11 +151,54 @@ class Sentinel:
 
     @property
     def tainted(self) -> bool:
-        """Whether private data was read in the conversation of the call being assessed."""
-        return self.tainted_for(self._taint_key())
+        """Whether private data was read in the conversation of the call being assessed.
+
+        A subtask run also counts its parent conversation: if the
+        conversation that handed the subtask out is tainted, the subtask's
+        calls are judged tainted too, for as long as either is."""
+        if self.tainted_for(self._taint_key()):
+            return True
+        task = _current_task.get()
+        return bool(
+            task is not None
+            and task.parent_conversation
+            and self.tainted_for(task.parent_conversation)
+        )
 
     def tainted_for(self, conversation: str | None) -> bool:
         return (conversation or "") in self._tainted
+
+    def snapshot_context(self, conversation: str | None = None) -> SentinelContext:
+        """Capture the Sentinel context of one conversation for a subtask.
+
+        Without an argument the conversation is the running task's, as in
+        :meth:`_taint_key`. The snapshot freezes the tainted set, so a
+        subtask that receives private work keeps the parent conversation's
+        taint even if that conversation is later cleared."""
+        if conversation is None:
+            conversation = self._taint_key()
+        return SentinelContext(
+            conversation=conversation or "",
+            tainted_conversations=frozenset(self._tainted),
+        )
+
+    def inherit_context(
+        self, context: SentinelContext | None, child_conversation: str | None
+    ) -> bool:
+        """Taint ``child_conversation`` when the snapshot's conversation is tainted.
+
+        The parent conversation is consulted both as the snapshot recorded
+        it and as it stands now, so taint the parent picked up between the
+        snapshot and this call is carried too. Returns True when the child
+        was tainted. Nothing is ever untainted here: inheritance only ever
+        adds taint, never removes it."""
+        if context is None or not child_conversation:
+            return False
+        parent = context.conversation
+        if not (context.tainted or (parent and self.tainted_for(parent))):
+            return False
+        self.taint(child_conversation)
+        return True
 
     def tainted_any(self) -> bool:
         """For a status view that is not answering for one conversation."""
@@ -138,15 +215,38 @@ class Sentinel:
 
     # ------------------------------------------------------------------ task scope
     def begin_task(
-        self, purpose: str = "", task_id: str | None = None, conversation: str | None = None
+        self,
+        purpose: str = "",
+        task_id: str | None = None,
+        conversation: str | None = None,
+        *,
+        parent_conversation: str | None = None,
+        inherited_context: SentinelContext | None = None,
+        execution_llm: BaseLLM | None = None,
     ) -> Any:
         """Mark the start of an agent run, within ``conversation`` when it has one.
-        Returns a token for :meth:`end_task`."""
+        Returns a token for :meth:`end_task`.
+
+        A subtask run names where it was handed out from, either as
+        ``parent_conversation`` or as a whole ``inherited_context`` snapshot
+        (see :meth:`snapshot_context`). When that parent conversation is
+        tainted, this run's own conversation is tainted from the start, and
+        the parent link stays on the task so taint the parent picks up
+        while the subtask runs counts too."""
+        parent = (parent_conversation or "").strip()
+        if inherited_context is not None and not parent:
+            parent = inherited_context.conversation
         ctx = TaskContext(
             id=task_id or uuid.uuid4().hex[:10],
             purpose=purpose.strip()[:200],
             conversation=(conversation or "").strip(),
+            parent_conversation=parent,
+            execution_llm=execution_llm,
         )
+        if inherited_context is not None:
+            self.inherit_context(inherited_context, ctx.conversation_id)
+        elif parent and self.tainted_for(parent):
+            self.taint(ctx.conversation_id)
         return _current_task.set(ctx)
 
     def end_task(self, token: Any) -> None:
@@ -166,9 +266,26 @@ class Sentinel:
     # ------------------------------------------------------------------ grants
     def forget_approvals(self) -> None:
         self.grants.clear()
+        self._mirror_revoke(None)
 
     def revoke(self, key: str) -> bool:
-        return self.grants.revoke(key)
+        revoked = self.grants.revoke(key)
+        self._mirror_revoke(key)
+        return revoked
+
+    def _mirror_revoke(self, key: str | None) -> None:
+        """Tell the gatekeeper about a revocation, so its own store drops
+        the grant too, paused or not: a grant taken back before the old
+        policy returns must not revive on either side. Best effort, like
+        mirroring a grant: the local store and the shared approvals file
+        already record the revocation, so a gatekeeper that misses it
+        reloads without the grant at its next start."""
+        if self.gatekeeper is None:
+            return
+        try:
+            self.gatekeeper.revoke(key)
+        except GatekeeperUnavailable as exc:
+            logger.warning("sentinel: revocation not mirrored to the gatekeeper: {}", exc)
 
     def active_grants(self) -> list[Grant]:
         ctx = _current_task.get()
@@ -271,11 +388,13 @@ class Sentinel:
         """Ask the gatekeeper process about this call and fold its answer in.
 
         Its deny is final: no local permission or prompt settles it. A standing
-        permission it holds settles a call the policy would have asked about.
-        Its ask makes the call ask even where the policy would not (the local
-        flow in guard() then runs, prompt included). It never loosens a local
-        deny, and a bare agreement from its own policy copy does not settle a
-        local ask: only its permissions do. A gatekeeper that cannot be reached
+        permission it holds settles a call the policy would have asked about,
+        unless the call carries a warning or the taint rule marked it: those
+        still ask locally, whatever the gatekeeper's permission says. Its ask
+        makes the call ask even where the policy would not (the local flow in
+        guard() then runs, prompt included). It never loosens a local deny,
+        and a bare agreement from its own policy copy does not settle a local
+        ask: only its permissions do. A gatekeeper that cannot be reached
         refuses the call outright: with the separation switched on, falling back
         to the local policy would hand the decision back to the very process it
         exists to keep honest, silently."""
@@ -321,7 +440,14 @@ class Sentinel:
             return result
         if gk.decision == Decision.DENY:
             return (Decision.DENY, list(gk.reasons), scope, "gatekeeper")
-        if gk.decision == Decision.ALLOW and gk.grant_scope and decision == Decision.ASK:
+        if (
+            gk.decision == Decision.ALLOW
+            and gk.grant_scope
+            and decision == Decision.ASK
+            and not assessment.warnings
+            and not result_policy.tainted_ask
+            and not gk.tainted_ask
+        ):
             return (Decision.ALLOW, list(gk.reasons), gk.grant_scope, "gatekeeper")
         if gk.decision == Decision.ASK and decision == Decision.ALLOW:
             merged = list(reasons) + [r for r in gk.reasons if r not in reasons]
@@ -379,9 +505,11 @@ class Sentinel:
             decision, reasons, scope, settled_by = consulted
 
         if decision == Decision.ASK:
+            # A standing permission settles only a plain ASK: a call with a
+            # warning, or one the taint rule marked, is approved every time.
             grant = (
                 None
-                if assessment.warnings
+                if assessment.warnings or result_policy.tainted_ask
                 else self.grants.match(key, task.conversation_id if task else None)
             )
             # auto mode skips the question, except for a call that carries a warning or
@@ -585,4 +713,4 @@ class Sentinel:
             return text
 
 
-__all__ = ["Sentinel", "TaskContext", "current_task"]
+__all__ = ["Sentinel", "SentinelContext", "TaskContext", "current_task"]

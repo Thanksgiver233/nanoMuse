@@ -12,14 +12,16 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from nanomuse.agent.core import MuseAgent
-from nanomuse.config import DeciderSettings, Settings, load_settings
+from nanomuse.config import DeciderSettings, LLMSettings, Settings, load_settings
 from nanomuse.cost import recording
 from nanomuse.cost.ledger import CostLedger, PriceEntry
 from nanomuse.cost.recording import TaskCostRecorder
+from nanomuse.llm import budget as task_budget
 from nanomuse.llm import decider as decider_module
 from nanomuse.llm.decider import (
     CheapestModelBackend,
@@ -32,7 +34,7 @@ from nanomuse.llm.decider import (
     state_hash,
 )
 from nanomuse.llm.mock import MockLLM
-from nanomuse.schema import LLMResponse
+from nanomuse.schema import AgentState, LLMResponse, Role
 from nanomuse.sentinel import AuditLog, Sentinel
 from nanomuse.tools import Terminate, ToolCollection
 from nanomuse.ui import HeadlessUI
@@ -457,7 +459,9 @@ def make_agent(settings: Settings, script: list) -> tuple[MuseAgent, MockLLM]:
 def enable_shadow(settings: Settings, monkeypatch: pytest.MonkeyPatch, decider: Decider) -> None:
     settings.decider.enabled = True
     settings.decider.mode = "shadow"
-    monkeypatch.setattr("nanomuse.agent.core.build_decider", lambda _settings: decider)
+    monkeypatch.setattr(
+        "nanomuse.agent.core.build_decider", lambda _settings, recorder=None: decider
+    )
 
 
 async def test_shadow_hook_logs_the_would_be_tier_and_changes_nothing(
@@ -503,10 +507,89 @@ async def test_shadow_hook_backend_failure_still_runs_the_task(
     assert line["would_choose"] is None
 
 
+async def test_concurrent_run_during_shadow_classification_is_refused_cleanly(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second run that arrives while the first run is awaited on the shadow
+    classification is refused at the door: it never reaches the classifier,
+    and it does not reset the first run's budget or request boundary
+    (``_task_start``) before being refused."""
+
+    class GatedBackend:
+        name = "gated"
+        model = "mock"
+
+        def __init__(self) -> None:
+            self.calls = 0
+            self.entered = [asyncio.Event(), asyncio.Event()]
+            self.release = [asyncio.Event(), asyncio.Event()]
+
+        async def ask_decision(self, request: DecideRequest) -> tuple[str, dict[str, int]]:
+            index = self.calls
+            self.calls += 1
+            self.entered[index].set()
+            await self.release[index].wait()
+            payload = {"answers": [{"probabilities": [1.0, 0.0, 0.0, 0.0, 0.0]}]}
+            return json.dumps(payload), {"input_tokens": 1, "output_tokens": 1}
+
+    class GatedLLM(MockLLM):
+        def __init__(self, script: list) -> None:
+            super().__init__(script)
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.budget_seen: task_budget.TaskBudget | None = None
+
+        async def ask(self, *args: Any, **kwargs: Any) -> LLMResponse:
+            self.budget_seen = task_budget.current()
+            self.entered.set()
+            await self.release.wait()
+            return await super().ask(*args, **kwargs)
+
+    backend = GatedBackend()
+    decider = make_decider(tmp_path, backend, timeout=30)
+    enable_shadow(settings, monkeypatch, decider)
+    agent, _plain_llm = make_agent(settings, [])
+    llm = GatedLLM([LLMResponse(content="the main answer")])
+    agent.llm = llm
+
+    first = asyncio.create_task(agent.run("first task"))
+    second: asyncio.Task[str] | None = None
+    try:
+        await asyncio.wait_for(backend.entered[0].wait(), timeout=5)
+        second = asyncio.create_task(agent.run("second task"))
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if second.done() or backend.entered[1].is_set():
+                break
+        assert second.done(), "the second run was not refused before the classifier"
+        assert isinstance(second.exception(), RuntimeError)
+        assert "already running" in str(second.exception())
+        assert backend.calls == 1
+
+        backend.release[0].set()
+        await asyncio.wait_for(llm.entered.wait(), timeout=5)
+        assert agent.state is AgentState.RUNNING
+        assert agent._task_start == 0
+        llm.release.set()
+        assert await first == "the main answer"
+        assert agent.state is AgentState.FINISHED
+        assert agent._task_start == 0
+        assert llm.budget_seen is not None and llm.budget_seen.calls == 1
+        assert agent.last_budget["calls"] == 1
+        assert len(llm.calls) == 1
+        assert [m.content for m in agent.messages if m.role == Role.USER] == ["first task"]
+    finally:
+        for event in backend.release:
+            event.set()
+        llm.release.set()
+        pending = [task for task in (first, second) if task is not None]
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
 async def test_disabled_hook_builds_nothing_and_logs_nothing(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def forbidden(_settings: Settings) -> Decider:
+    def forbidden(_settings: Settings, recorder: object = None) -> Decider:
         raise AssertionError("build_decider ran while the layer is disabled")
 
     monkeypatch.setattr("nanomuse.agent.core.build_decider", forbidden)
@@ -515,6 +598,69 @@ async def test_disabled_hook_builds_nothing_and_logs_nothing(
     assert result == "plain run"
     assert len(llm.calls) == 1
     assert not (settings.data_dir / "decider-log.jsonl").exists()
+
+
+async def test_classifier_cost_uses_the_app_recorder_not_the_global(
+    tmp_path: Path,
+) -> None:
+    """No global recorder installed: the app recorder still gets the entry."""
+    assert recording.installed() is None
+    books = CostLedger(prices={"mock": PriceEntry("mock", 1.0, 2.0)})
+    recorder = TaskCostRecorder(ledger=books, device_id="app-device")
+    backend = backend_replying({"answers": [{"p_yes": 0.8}]})
+    decider = Decider(
+        backend,
+        settings=DeciderSettings(enabled=True),
+        log_path=tmp_path / "decider-log.jsonl",
+        recorder=recorder,
+    )
+    outcome = await decider.decide(
+        "triage",
+        DecideRequest(state=STATE, questions=[YesNoQuestion(instructions="Urgent?")]),
+    )
+    assert outcome.failure is None
+    (entry,) = books.entries
+    assert entry.task_id == "decider:triage"
+    assert entry.device_id == "app-device"
+    assert recording.installed() is None
+
+
+async def test_normal_startup_without_a_global_recorder(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An agent run with the shadow layer on and no global recorder.
+
+    The app hands its recorder to the agent; the classifier call must
+    land in that ledger, and nothing may require (or install) the
+    process-wide fallback for a normal run to start and finish.
+    """
+    assert recording.installed() is None
+    books = CostLedger(prices={"mock": PriceEntry("mock", 1.0, 2.0)})
+    recorder = TaskCostRecorder(ledger=books, device_id="app-device")
+    backend = backend_replying({"answers": [{"probabilities": [0.0, 0.0, 0.0, 0.2, 0.8]}]})
+    seen: dict[str, object] = {}
+
+    def fake_build(_settings: Settings, recorder: object = None) -> Decider:
+        seen["recorder"] = recorder
+        return Decider(
+            backend,
+            settings=DeciderSettings(enabled=True),
+            log_path=tmp_path / "decider-log.jsonl",
+            recorder=recorder,  # type: ignore[arg-type]
+        )
+
+    settings.decider.enabled = True
+    settings.decider.mode = "shadow"
+    monkeypatch.setattr("nanomuse.agent.core.build_decider", fake_build)
+    agent, _llm = make_agent(settings, [LLMResponse(content="the main answer")])
+    agent.cost_recorder = recorder
+    result = await agent.run("do the hard thing")
+    assert result == "the main answer"
+    assert seen["recorder"] is recorder
+    assert recording.installed() is None
+    classifier = [e for e in books.entries if e.task_id == "decider:task_difficulty"]
+    assert len(classifier) == 1
+    assert classifier[0].device_id == "app-device"
 
 
 # ------------------------------------------------------------------ active routing
@@ -568,7 +714,9 @@ def enable_active(
     settings.decider.enabled = True
     settings.decider.mode = "active"
     settings.decider.escalated_model = escalated_model
-    monkeypatch.setattr("nanomuse.agent.core.build_decider", lambda _settings: decider)
+    monkeypatch.setattr(
+        "nanomuse.agent.core.build_decider", lambda _settings, recorder=None: decider
+    )
     strong = escalated_llm if escalated_llm is not None else MockLLM([LLMResponse(content="x")])
     monkeypatch.setattr("nanomuse.llm.factory.llm_ready", lambda *_a, **_k: True)
     monkeypatch.setattr("nanomuse.llm.factory.create_llm", lambda *_a, **_k: strong)
@@ -641,7 +789,9 @@ async def test_active_without_an_escalated_model_logs_and_routes_nothing(
     settings.decider.enabled = True
     settings.decider.mode = "active"
     settings.decider.escalated_model = ""
-    monkeypatch.setattr("nanomuse.agent.core.build_decider", lambda _settings: decider)
+    monkeypatch.setattr(
+        "nanomuse.agent.core.build_decider", lambda _settings, recorder=None: decider
+    )
 
     def forbidden_create(*_a: object, **_k: object) -> MockLLM:
         raise AssertionError("create_llm ran with no escalated model configured")
@@ -676,3 +826,186 @@ async def test_active_backend_failure_still_runs_the_task(
     assert line["acted"] is False
     assert line["p_escalate"] is None
     assert line["inactive_reason"] == "no_decision"
+
+
+async def test_active_routing_two_apps_each_ledger_gets_its_own_classification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two apps in one process, active routing on both, no global recorder.
+
+    Each app's classification call must land in that app's own ledger
+    (the recorder the agent was handed), never the other app's and never
+    a process-wide fallback: this is the #922 recorder fix exercised
+    through the active path.
+    """
+    assert recording.installed() is None
+    apps = []
+    for name in ("app-one", "app-two"):
+        data_dir = tmp_path / name
+        data_dir.mkdir()
+        cfg = Settings(data_dir=data_dir)
+        cfg.decider.enabled = True
+        cfg.decider.mode = "active"
+        cfg.decider.escalated_model = "strong-model"
+        books = CostLedger(prices={"mock": PriceEntry("mock", 1.0, 2.0)})
+        recorder = TaskCostRecorder(ledger=books, device_id=name)
+        backend = backend_replying({"answers": [{"probabilities": [0.0, 0.0, 0.0, 0.2, 0.8]}]})
+        strong = MockLLM([LLMResponse(content=f"{name} strong answer")])
+        apps.append((name, cfg, books, recorder, backend, strong))
+
+    backends = {cfg.data_dir: backend for _n, cfg, _b, _r, backend, _s in apps}
+    strongs = {cfg.data_dir: strong for _n, cfg, _b, _r, _be, strong in apps}
+
+    def fake_build(cfg: Settings, recorder: object = None) -> Decider:
+        return Decider(
+            backends[cfg.data_dir],
+            settings=DeciderSettings(enabled=True, mode="active"),
+            log_path=cfg.data_dir / "decider-log.jsonl",
+            recorder=recorder,  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr("nanomuse.agent.core.build_decider", fake_build)
+    monkeypatch.setattr("nanomuse.llm.factory.llm_ready", lambda *_a, **_k: True)
+    monkeypatch.setattr(
+        "nanomuse.llm.factory.create_llm",
+        lambda _slot, data_dir=None: strongs[data_dir],
+    )
+
+    for name, cfg, books, recorder, _backend, strong in apps:
+        agent, llm = make_agent(cfg, [LLMResponse(content="plain answer")])
+        agent.cost_recorder = recorder
+        result = await agent.run("do the hard thing")
+        assert result == f"{name} strong answer"
+        assert len(strong.calls) == 1 and len(llm.calls) == 0
+        classifier = [e for e in books.entries if e.task_id == "decider:task_difficulty"]
+        assert len(classifier) == 1, name
+        assert classifier[0].device_id == name
+    assert recording.installed() is None
+
+
+async def test_active_scoring_and_escalated_model_use_the_selected_provider(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The thread's selected provider serves both decider calls.
+
+    The configured [llm] slot is the default provider; the current
+    client carries a different selected slot. Scoring already follows
+    the selected slot, and the escalated model must be built on that
+    same slot (provider, endpoint and key), not on the default one.
+    """
+    settings.decider.enabled = True
+    settings.decider.mode = "active"
+    settings.decider.model = "scorer-model"
+    settings.decider.escalated_model = "strong-model"
+    assert settings.llm.provider == "openai"  # the default slot the run did not select
+
+    built: list[LLMSettings] = []
+    strong = MockLLM([LLMResponse(content="the strong answer")])
+
+    def create(slot: LLMSettings, data_dir: Path | None = None) -> MockLLM:
+        built.append(slot)
+        if slot.model == "scorer-model":
+            return MockLLM(
+                [LLMResponse(content='{"answers": [{"probabilities": [0, 0, 0, 0.2, 0.8]}]}')]
+            )
+        return strong
+
+    monkeypatch.setattr("nanomuse.llm.factory.create_llm", create)
+    agent, _llm = make_agent(settings, [LLMResponse(content="the plain answer")])
+    selected = MockLLM([LLMResponse(content="the selected answer")])
+    selected.settings = LLMSettings(  # type: ignore[attr-defined]
+        provider="openrouter", model="shared-model", api_key="sk-selected"
+    )
+    agent.llm = selected
+
+    assert await agent.run("do the hard thing") == "the strong answer"
+    by_model = {slot.model: slot for slot in built}
+    assert set(by_model) == {"scorer-model", "strong-model"}
+    for slot in by_model.values():
+        assert slot.provider == "openrouter"
+        assert slot.endpoint == "https://openrouter.ai/api/v1"
+        assert slot.api_key == "sk-selected"
+
+
+async def test_active_switching_providers_with_the_same_model_name(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same model names on a new provider must not reuse the old client.
+
+    Both providers serve a current model called ``shared-model`` and
+    the escalated model keeps one name too, so a cache keyed by model
+    name alone would hand the second run the first provider's
+    escalated client. Scoring and escalation both follow the switch.
+    """
+    settings.decider.enabled = True
+    settings.decider.mode = "active"
+    settings.decider.model = "scorer-model"
+    settings.decider.escalated_model = "strong-model"
+
+    built: list[LLMSettings] = []
+    strongs: list[MockLLM] = []
+
+    def create(slot: LLMSettings, data_dir: Path | None = None) -> MockLLM:
+        built.append(slot)
+        if slot.model == "scorer-model":
+            return MockLLM(
+                [LLMResponse(content='{"answers": [{"probabilities": [0, 0, 0, 0.2, 0.8]}]}')]
+            )
+        strong = MockLLM([LLMResponse(content=f"strong via {slot.provider}")])
+        strongs.append(strong)
+        return strong
+
+    monkeypatch.setattr("nanomuse.llm.factory.create_llm", create)
+    agent, _llm = make_agent(settings, [LLMResponse(content="the plain answer")])
+
+    for provider, key in (("openrouter", "sk-first"), ("groq", "sk-second")):
+        selected = MockLLM([LLMResponse(content="the selected answer")])
+        selected.settings = LLMSettings(  # type: ignore[attr-defined]
+            provider=provider, model="shared-model", api_key=key
+        )
+        agent.llm = selected
+        assert await agent.run("do the hard thing") == f"strong via {provider}"
+
+    assert [slot.provider for slot in built if slot.model == "scorer-model"] == [
+        "openrouter",
+        "groq",
+    ]
+    assert [slot.provider for slot in built if slot.model == "strong-model"] == [
+        "openrouter",
+        "groq",
+    ]
+    assert [slot.api_key for slot in built if slot.model == "strong-model"] == [
+        "sk-first",
+        "sk-second",
+    ]
+    assert len(strongs) == 2
+    assert [len(strong.calls) for strong in strongs] == [1, 1]
+
+
+async def test_active_can_act_when_would_choose_says_default(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``would_choose`` and ``acted`` measure different things.
+
+    ``would_choose`` compares the weighted score with the threshold;
+    ``acted`` needs the probability mass on the escalated levels
+    (``p_escalate``) to reach it. Mass concentrated on the second
+    highest level gives a score below the line (0.45) with
+    ``p_escalate`` on it (0.6), so the log says default and the run
+    still escalates. The spread-out case above is the mirror image.
+    """
+    backend = backend_replying({"answers": [{"probabilities": [0.4, 0.0, 0.0, 0.6, 0.0]}]})
+    decider = make_decider(tmp_path, backend)
+    strong = MockLLM([LLMResponse(content="the strong answer")])
+    enable_active(settings, monkeypatch, decider, escalated_llm=strong)
+    agent, llm = make_agent(settings, [LLMResponse(content="the plain answer")])
+    result = await agent.run("a concentrated task")
+    assert result == "the strong answer"
+    assert len(strong.calls) == 1
+    assert len(llm.calls) == 0
+    (line,) = log_lines(tmp_path)
+    assert line["score"] == pytest.approx(0.45)
+    assert line["would_choose"] == "default"
+    assert line["p_escalate"] == pytest.approx(0.6)
+    assert line["acted"] is True
+    assert line["model"] == "strong-model"

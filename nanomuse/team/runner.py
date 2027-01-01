@@ -18,7 +18,14 @@ collection, Sentinel, UI and audit log), narrowed by the preset:
   (``nanomuse.team.store.ledger_evidence``);
 - the preset's prompt and the provenance line
   (``nanomuse.team.presets.envelope_note``) ride along as the
-  conversation's prompt addendum.
+  conversation's prompt addendum;
+- the parent conversation's Sentinel context rides along too: the
+  factory snapshots it (see :meth:`MuseAgentFactory._parent_context`)
+  and the subtask is built with that snapshot, so the Sentinel judges
+  the subtask's calls with the parent conversation's taint. A subtask
+  that receives a private brief is not a clean conversation, and an
+  outbound call the parent conversation would have to ask for does
+  not go out from the subtask without asking.
 
 Tests inject their own factory instead: anything callable with
 ``(preset, assignment)`` returning a :class:`SubtaskRun`.
@@ -28,17 +35,22 @@ Two guards live here, both tightening, neither bypassing:
 - the *stall watch* counts tool calls as the subtask makes them:
   successful calls, and failures by their error signature.  A run
   with no successful call that meets the same error
-  ``after_errors`` times in a row is going nowhere; so is a run past
-  its tool-call cap when one is set.  Either way the watch turns the
-  current call's result into a stop, the agent loop ends, and the
-  executor settles the assignment failed as stalled, with the counts
-  written to the assignment's events.  The main loop's own stuck
-  detection is a different signal (repeated replies) and is left
-  alone.  Calls the Sentinel refuses never reach a tool, so they are
-  not the watch's evidence.
+  ``after_errors`` times in a row is going nowhere; so is a run that
+  tries a call past its tool-call cap when one is set (the cap is
+  the number of calls allowed, so using it up and then answering is
+  finishing inside the budget, and the call past it never runs).
+  Either way the watch turns the current call's result into a stop,
+  the agent loop ends, and the executor settles the assignment
+  failed as stalled, with the counts written to the assignment's
+  events.  The main loop's own stuck detection is a different signal
+  (repeated replies) and is left alone.  Calls the Sentinel refuses
+  never reach a tool, so they are not the watch's evidence.  The
+  ``terminate`` call is exempt from the cap and never stalls: its
+  status is the run's actual outcome, which the watch records for
+  the executor, so a failed terminate with a summary settles failed
+  and a successful one on the last allowed call settles completed.
 - the *gate and ceiling* wrapper sits in front of the real Sentinel
-  (below).  The gate serves read-only presets: ``guard`` first asks
-  the preset layer whether the call only reads
+  (below).  The gate serves read-only presets: ``guard`` first asks the preset layer whether the call only reads
   (``nanomuse.team.presets.is_read_only_call``) and refuses it on the
   spot when it does not, before any approval is asked for.  The
   ceiling serves every role: it is the assignment's frozen level,
@@ -66,12 +78,14 @@ from pydantic import PrivateAttr
 
 from nanomuse.agent.core import MuseAgent
 from nanomuse.config import Settings
+from nanomuse.cost.recording import TaskCostRecorder
 from nanomuse.goals import GoalStore
 from nanomuse.llm.base import BaseLLM
 from nanomuse.logger import logger
 from nanomuse.memory import MemoryStore
 from nanomuse.schema import RiskLevel, ToolCall, ToolResult
-from nanomuse.sentinel import AuditLog, Sentinel
+from nanomuse.sentinel import AuditLog, Sentinel, SentinelContext
+from nanomuse.sentinel.gate import current_task
 from nanomuse.team.presets import (
     RolePreset,
     assessed_risk,
@@ -100,6 +114,10 @@ class StallWatch:
         self.calls = 0
         self.successes = 0
         self.stalled_reason = ""
+        # The status of the run's terminate call, once it made one:
+        # "success" or "failure".  The executor settles by this actual
+        # outcome, never by whether a summary came with it.
+        self.terminate_status = ""
         self._streak_signature: tuple[str, str] | None = None
         self._streak = 0
 
@@ -107,9 +125,34 @@ class StallWatch:
     def stalled(self) -> bool:
         return bool(self.stalled_reason)
 
-    def record(self, tool_name: str, result: ToolResult) -> bool:
+    def over_cap(self, tool_name: str) -> bool:
+        """Whether this call would pass the cap, checked before it runs.
+
+        The cap is the number of calls allowed: a call that would pass
+        it is refused here and never executes, so the run stalls
+        unfinished instead of doing one call too many.  ``terminate``
+        is always allowed through, at any count: reporting the
+        outcome is not work past the cap.
+        """
+        if tool_name == "terminate" or not self.policy.max_tool_calls:
+            return False
+        if self.calls < self.policy.max_tool_calls:
+            return False
+        self.stalled_reason = f"tool call cap reached ({self.policy.max_tool_calls})"
+        return True
+
+    def record(self, tool_name: str, result: ToolResult, *, terminate_status: str = "") -> bool:
         """Count one finished call.  True means: stop the run here."""
         self.calls += 1
+        if terminate_status:
+            # The run ended by its own report.  Record the actual
+            # outcome and never stall it: the cap and the error streak
+            # judge work in progress, not a finished run.  A failed
+            # terminate is not a successful call.
+            self.terminate_status = terminate_status
+            if terminate_status == "success":
+                self.successes += 1
+            return False
         if result.ok:
             self.successes += 1
             self._streak = 0
@@ -124,7 +167,12 @@ class StallWatch:
                     f" in a row (last from {tool_name})"
                 )
                 return True
-        if self.policy.max_tool_calls and self.calls >= self.policy.max_tool_calls:
+        if self.policy.max_tool_calls and self.calls > self.policy.max_tool_calls:
+            # Past the cap, not at it: exactly ``max_tool_calls`` calls
+            # is the budget used up, which the run may still answer
+            # from.  The tracked tool refuses the call past the cap
+            # before it runs (``over_cap``); this keeps the same rule
+            # for a call recorded any other way.
             self.stalled_reason = f"tool call cap reached ({self.policy.max_tool_calls})"
             return True
         return False
@@ -163,8 +211,16 @@ class _TrackedTool(BaseTool):
         return self._inner.assess(args)
 
     async def execute(self, **kwargs: Any) -> ToolResult:
+        if self._watch.over_cap(self._inner.name):
+            return ToolResult(output=f"(subtask stopped: {self._watch.stalled_reason})", stop=True)
         result = await safe_execute(self._inner, kwargs)
-        if not self._watch.record(self._inner.name, result):
+        terminate_status = ""
+        if self._inner.name == "terminate" and result.ok and result.stop:
+            # The status the model reported, with the tool's own
+            # default: anything but an explicit failure is success,
+            # the same reading the agent loop gives it.
+            terminate_status = "failure" if kwargs.get("status") == "failure" else "success"
+        if not self._watch.record(self._inner.name, result, terminate_status=terminate_status):
             return result
         note = f"(subtask stopped: {self._watch.stalled_reason})"
         if result.ok:
@@ -257,6 +313,16 @@ class SubtaskRun:
     async def run(self, task: str) -> str:
         return str(await self.agent.run(task))
 
+    @property
+    def stop_reason(self) -> str:
+        """Why the agent loop stopped, when the agent records it.
+
+        ``terminate_failure`` is the loop's own reading of a failed
+        ``terminate``; the executor settles by it beside the watch's
+        record, so the actual outcome wins however the run was built.
+        """
+        return str(getattr(self.agent, "last_stop_reason", "") or "")
+
 
 # The factory the squad's executor calls: preset and assignment in,
 # one built run out.
@@ -314,6 +380,9 @@ class MuseAgentFactory:
         stall_policy: StallPolicy | None = None,
         on_tool_refused: Callable[[Assignment, str, str], None] | None = None,
         on_ceiling_refused: Callable[[Assignment, str, str], None] | None = None,
+        parent_conversation: str | None = None,
+        parent_context: SentinelContext | None = None,
+        cost_recorder: TaskCostRecorder | None = None,
     ) -> None:
         self.settings = settings
         self.tools = tools
@@ -329,6 +398,44 @@ class MuseAgentFactory:
         )
         self.on_tool_refused = on_tool_refused
         self.on_ceiling_refused = on_ceiling_refused
+        # The conversation every subtask from this factory is handed out
+        # from, when the caller knows it up front. A per-call context or
+        # conversation (the squad passes the one it captured at dispatch)
+        # and the running task's context both take precedence over these;
+        # see _parent_context.
+        self.parent_conversation = parent_conversation
+        self.parent_context = parent_context
+        # The app's cost recorder, handed to every subtask agent so a
+        # subtask's spend lands in the parent app's ledger (and its
+        # budget gate answers for it) instead of the process-wide
+        # fallback, which a normal startup never installs.
+        self.cost_recorder = cost_recorder
+
+    def _parent_context(
+        self,
+        *,
+        parent_context: SentinelContext | None = None,
+        parent_conversation: str | None = None,
+    ) -> SentinelContext | None:
+        """The parent conversation's Sentinel context for one subtask.
+
+        The sources, in order: a snapshot handed to this call, a
+        conversation named for this call (snapshotted here, from the
+        Sentinel this factory shares with the parent), the factory's own
+        snapshot or conversation, and the running task's context, which
+        is the parent run whenever a dispatch happens inside one. None
+        when no parent is known by any of them: the subtask then runs
+        with only its own context, exactly as before."""
+        if parent_context is not None:
+            return parent_context
+        named = parent_conversation or self.parent_conversation
+        if named:
+            return self.sentinel.snapshot_context(named)
+        if self.parent_context is not None:
+            return self.parent_context
+        if current_task() is not None:
+            return self.sentinel.snapshot_context()
+        return None
 
     def _refused(self, assignment: Assignment, tool_name: str, detail: str) -> None:
         self.audit.record(
@@ -344,7 +451,14 @@ class MuseAgentFactory:
         if self.on_ceiling_refused is not None:
             self.on_ceiling_refused(assignment, tool_name, detail)
 
-    def __call__(self, preset: RolePreset, assignment: Assignment) -> SubtaskRun:
+    def __call__(
+        self,
+        preset: RolePreset,
+        assignment: Assignment,
+        *,
+        parent_context: SentinelContext | None = None,
+        parent_conversation: str | None = None,
+    ) -> SubtaskRun:
         watch = StallWatch(self.stall_policy)
         face = read_only_face(self.tools) if preset.read_only else self.tools
         tracked = ToolCollection(*[_TrackedTool(tool, watch) for tool in face])
@@ -360,6 +474,17 @@ class MuseAgentFactory:
                     assignment, tool_name, detail
                 ),
             )
+        context = self._parent_context(
+            parent_context=parent_context, parent_conversation=parent_conversation
+        )
+        if context is not None:
+            # Carry the parent's taint into the subtask's own conversation
+            # now, and keep the snapshot and the parent link on the agent:
+            # the agent hands both to the Sentinel at begin_task, so taint
+            # the parent picks up while the subtask runs counts too. The
+            # assignment id stays the conversation id, so the cost ledger
+            # still records the subtask's calls under the assignment.
+            self.sentinel.inherit_context(context, assignment.id)
         agent = MuseAgent(
             self.settings,
             self.llm_for_tier(preset),
@@ -370,6 +495,9 @@ class MuseAgentFactory:
             memory=self.memory,
             goals=self.goals,
             conversation_id=assignment.id,
+            parent_conversation_id=context.conversation if context is not None else None,
+            inherited_sentinel_context=context,
+            cost_recorder=self.cost_recorder,
         )
         note = preset.system_prompt + "\n\n" + envelope_note(assignment.origin)
         agent.prompt_addendum = lambda: note

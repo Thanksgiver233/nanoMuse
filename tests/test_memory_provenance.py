@@ -87,6 +87,30 @@ def test_update_keeps_provenance_unless_told_otherwise(tmp_path: Path) -> None:
     store.close()
 
 
+def test_a_rewrite_without_confidence_does_not_inherit_the_old_score(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "mem.db")
+    old = store.add("lives in Berlin", model="qwen3.6-27b", confidence=0.9)
+    change = store.replace([old.id], "lives in Hamburg", action="rewrite", model="gpt-6")
+    assert change is not None and change.after is not None
+    # a rewrite is a new statement by its own writer: no confidence was given,
+    # so the new line's confidence is unknown, not the replaced line's 0.9
+    assert change.after.model == "gpt-6" and change.after.confidence is None
+    again = store.replace([change.after.id], "lives in Munich", action="rewrite")
+    assert again is not None and again.after is not None
+    # and no writer was named either: the old writer's name is not inherited
+    assert again.after.model == "" and again.after.confidence is None
+    store.close()
+
+
+def test_unknown_confidence_neither_wins_nor_loses() -> None:
+    known = _item(confidence=0.4)
+    unknown = _item(id="m_2", confidence=None)
+    winner, reason = resolve_conflict(known, unknown)
+    assert reason == "keep-both" and winner is known
+    winner, reason = resolve_conflict(unknown, known)
+    assert reason == "keep-both" and winner is unknown
+
+
 def test_a_merge_inherits_provenance(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path / "mem.db")
     first = store.add("likes window seats", model="qwen3.6-27b", confidence=0.7)
@@ -186,3 +210,51 @@ def test_nothing_separating_them_keeps_both() -> None:
     second = _item(id="m_2", confidence=0.7)
     winner, reason = resolve_conflict(first, second)
     assert winner is first and reason == "keep-both"
+
+
+# ------------------------------------- stale embeddings
+
+
+def test_rewrite_and_restore_discard_stale_embeddings(tmp_path: Path) -> None:
+    from nanomuse.memory.store import content_hash
+
+    store = MemoryStore(tmp_path / "mem.db")
+    old = store.add("lives in Berlin", model="gpt-6", confidence=0.9)
+    store.put_vectors("embed-1", {old.id: (content_hash(old.content), [0.1, 0.2])})
+    assert store.indexed_count("embed-1") == 1
+
+    change = store.replace(
+        [old.id], "lives in Hamburg", action="rewrite", model="gpt-7", confidence=0.8
+    )
+    assert change is not None and change.after is not None
+    # The rewritten line carries its own writer, and the old text's vector
+    # does not follow it (nor linger under the removed id).
+    assert change.after.model == "gpt-7" and change.after.confidence == 0.8
+    assert store.vectors("embed-1") == {}
+
+    store.put_vectors(
+        "embed-1", {change.after.id: (content_hash(change.after.content), [0.3, 0.4])}
+    )
+    assert store.indexed_count("embed-1") == 1
+    restored = store.restore(change.id)
+    assert restored is not None
+    back = store.get(old.id)
+    assert back is not None
+    assert back.model == "gpt-6" and back.confidence == 0.9, "restore keeps provenance"
+    assert store.vectors("embed-1") == {}, "the rewritten line's vector is discarded too"
+
+
+def test_an_edit_discards_the_old_texts_embedding(tmp_path: Path) -> None:
+    from nanomuse.memory.store import content_hash
+
+    store = MemoryStore(tmp_path / "mem.db")
+    item = store.add("likes tea", model="gpt-6", confidence=0.7)
+    store.put_vectors("embed-1", {item.id: (content_hash(item.content), [0.1])})
+    store.update(item.id, "likes coffee")
+    assert store.vectors("embed-1") == {}
+    # A label-only edit keeps the vector: the text it embeds is unchanged.
+    edited = store.get(item.id)
+    assert edited is not None
+    store.put_vectors("embed-1", {item.id: (content_hash(edited.content), [0.2])})
+    store.update(item.id, edited.content, category="preference")
+    assert store.indexed_count("embed-1") == 1

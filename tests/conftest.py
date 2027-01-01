@@ -63,7 +63,7 @@ _PROXY_VARIABLES: tuple[str, ...] = (
 
 
 @pytest.fixture(autouse=True)
-def _own_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def _own_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """The developer's shell does not reach the tests.
 
     ``load_settings`` honours ``NANOMUSE_*`` and the provider key variables over the
@@ -80,6 +80,31 @@ def _own_environment(monkeypatch: pytest.MonkeyPatch) -> None:
             or name in _PROXY_VARIABLES
         ):
             monkeypatch.delenv(name, raising=False)
+
+    # The real OS keychain is part of the machine, not the test. A headless
+    # macOS runner can block forever in a keychain lookup waiting for an
+    # authorization prompt nobody can answer, and a Windows run would write
+    # test keys into Credential Manager. Point keyring at the file-backed
+    # fake in tests/fake_keyring.py with a store inside this test's tmp_path;
+    # child processes inherit both variables and read the same fake. The
+    # repository root goes on PYTHONPATH so a child started from another
+    # directory can still import the backend.
+    root = str(Path(__file__).resolve().parents[1])
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "tests.fake_keyring.FileKeyring")
+    monkeypatch.setenv("NANOMUSE_TEST_KEYRING_FILE", str(tmp_path / "test-keyring.json"))
+    pythonpath = os.environ.get("PYTHONPATH", "")
+    if root not in pythonpath.split(os.pathsep):
+        monkeypatch.setenv("PYTHONPATH", root + (os.pathsep + pythonpath if pythonpath else ""))
+    # keyring caches the backend it first loaded, so the environment alone
+    # would not move a parent process that already touched a real backend.
+    try:
+        import keyring
+
+        from tests.fake_keyring import FileKeyring
+
+        keyring.set_keyring(FileKeyring())
+    except ImportError:
+        pass
 
 
 @pytest.fixture()

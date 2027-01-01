@@ -46,6 +46,7 @@ from nanomuse.phone import PhoneLink
 from nanomuse.private import keep_private
 from nanomuse.reminders import Reminder
 from nanomuse.schema import Attachment, Message, Role
+from nanomuse.sentinel.gatekeeper import GatekeeperUnavailable
 from nanomuse.sentinel.grants import normalize_scope
 from nanomuse.server import firstrun
 from nanomuse.server.connections import Connections
@@ -534,6 +535,9 @@ class MuseService:
         self._hook_accepted: dict[str, float] = {}
         # what start() is busy with, for /api/health and the log while the app comes up
         self.starting: str = "not started"
+        # a startup failure the app must not paper over (the gatekeeper was
+        # asked for and could not start): /api/health reports it, ok=false
+        self.startup_error: str = ""
         self._tidying = False
         self._writing_feed = False
         self._feed_failed_at: float | None = None
@@ -599,6 +603,14 @@ class MuseService:
             logger.warning(
                 "starting: {} did not finish in {:.0f}s; going on without it", name, timeout
             )
+        except GatekeeperUnavailable as exc:
+            # The one startup failure that is not "going on without it": an app
+            # that asked for the gatekeeper does not run ungated, so this stops
+            # startup (and /api/health names it if the socket already opened).
+            self.starting = ""
+            self.startup_error = str(exc)
+            logger.warning("starting: {} failed: {}: {}", name, type(exc).__name__, exc)
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("starting: {} failed: {}: {}", name, type(exc).__name__, exc)
 
@@ -974,6 +986,9 @@ class MuseService:
             skills=self.app.skills,
             session_file=session_file,
             conversation_id=thread_id,
+            # A thread agent belongs to this service's one app, so it
+            # feeds that app's cost recorder and no other app's.
+            cost_recorder=self.app.cost_recorder,
         )
         if session_file.exists():
             try:

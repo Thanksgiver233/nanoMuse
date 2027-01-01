@@ -43,16 +43,37 @@ parent's.  The empty string means no level was recorded (a row from
 before levels, or a caller that set none), and execution applies no
 ceiling to such an assignment.  Only the named level and the
 parent's frozen one enter the composition: changing a preset or a
-setting afterwards cannot move a level already written.
+setting afterwards cannot move a level already written.  The store
+never looks a role preset up: ``role`` is a label it records, not a
+key it resolves, so an assignment written here directly carries no
+preset ceiling from its role name.  The preset enters one layer up,
+where ``Squad.dispatch`` names the effective preset's ceiling as
+the enqueue level; that is the supported path for handing out
+squad work, and a direct caller wanting a bound names ``level``
+itself.
 
 The lifecycle is seven states: ``queued``, ``running``, ``waiting``,
 ``needs_input`` and the three terminal states ``completed``,
 ``failed``, ``cancelled``.  A terminal state is written once, by
 ``settle``; a second settle is refused, so a result can never be
-rewritten after the fact.  ``result`` is a summary, capped at
+rewritten after the fact.  The write itself is one conditional
+update that only matches a still open assignment, so two connections
+settling the same assignment cannot both win: the loser's update
+matches no row and it is refused instead.  ``result`` is a summary, capped at
 ``RESULT_LIMIT`` characters with the cut marked; the full text of a
 piece of work lives wherever the work itself put it, not in this
 ledger.
+
+Every store instance is an *owner*: it registers itself in the
+ledger and heartbeats while it lives, and each assignment records
+the owner that handed it out (or last moved it).  That is what lets
+a startup reconcile tell abandoned work from live work when two
+servers share one ``squad.db``: an assignment whose owner still
+heartbeats belongs to a running server and is left alone, result
+and all; only work whose owner is gone (closed cleanly, or silent
+past its lease after a crash) is reconciled.  Ledgers written
+before owners existed carry no owner on their assignments, which
+reads as abandoned, exactly as a restart always treated them.
 """
 
 from __future__ import annotations
@@ -60,9 +81,11 @@ from __future__ import annotations
 import builtins  # ``list`` is a method name below; the class body needs the type
 import json
 import sqlite3
+import threading
+import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -124,6 +147,14 @@ def compose_level(parent_level: str, own_level: str) -> str:
 # assignment one restart.  A second startup that still finds the
 # assignment open counts these marks and spares it no further.
 RETRY_EVENT = "reconcile_retry"
+# How long an owner's silence may last before its work counts as
+# abandoned.  The owner heartbeats well inside the lease, so only a
+# stopped owner (closed, crashed, or stalled past the whole lease)
+# ever crosses it.  A restart inside the lease spares a crashed
+# owner's work one startup rather than risk settling live work;
+# the next startup, past the lease, reconciles it.
+OWNER_LEASE_SECONDS = 10.0
+_HEARTBEAT_SECONDS = 2.0
 
 
 def _now() -> str:
@@ -184,6 +215,9 @@ class Assignment:
     level: str = ""
     created_at: str = ""
     settled_at: str = ""
+    # The store instance that handed this out or last moved it;
+    # empty on rows written before owners existed.
+    owner_id: str = ""
 
     @property
     def terminal(self) -> bool:
@@ -207,6 +241,14 @@ class ReconcileReport:
 
     interrupted: list[str]
     retry_marked: list[str]
+    # Assignments that had already started when the previous run
+    # stopped, with no finished cost record to show what they did:
+    # settled ``failed`` with the outcome ``uncertain``, never retried.
+    uncertain: list[str] = field(default_factory=list)
+    # Assignments left exactly as they were because their owner is
+    # still heartbeating: another live server is working on them,
+    # and its eventual result must be the one that lands.
+    live: list[str] = field(default_factory=list)
 
 
 # An evidence check: did this assignment already act on the outside
@@ -229,17 +271,32 @@ class SquadStore:
         *,
         max_depth: int = 2,
         max_per_root: int = 0,
+        lease_seconds: float = OWNER_LEASE_SECONDS,
     ) -> None:
         if max_depth < 0:
             raise ValueError("max_depth must be 0 or more")
         if max_per_root < 0:
             raise ValueError("max_per_root must be 0 or more (0 means no cap)")
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be more than 0")
         self.path = str(path)
         self.max_depth = max_depth
         self.max_per_root = max_per_root
+        self.lease_seconds = lease_seconds
+        # This instance's identity as an owner.  Fresh on every open:
+        # a restarted server is a new owner, and the old owner's
+        # silence is what marks its work abandoned.
+        self.owner_id = "o_" + uuid.uuid4().hex[:16]
+        self._closed = False
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._conn = sqlite3.connect(self.path, check_same_thread=False, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
+        # A second connection settling the same assignment waits for
+        # the first writer instead of failing on the lock, so the
+        # conditional update in settle() is what decides the race.
+        self._conn.execute("PRAGMA busy_timeout = 5000")
         self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS assignments (
@@ -255,7 +312,8 @@ class SquadStore:
                 result TEXT NOT NULL DEFAULT '',
                 level TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
-                settled_at TEXT NOT NULL DEFAULT ''
+                settled_at TEXT NOT NULL DEFAULT '',
+                owner_id TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -266,12 +324,145 @@ class SquadStore:
             );
             CREATE INDEX IF NOT EXISTS events_by_assignment
                 ON events (assignment_id, id);
+            CREATE TABLE IF NOT EXISTS owners (
+                owner_id TEXT PRIMARY KEY,
+                heartbeat_at REAL NOT NULL
+            );
             """
+        )
+        # A ledger written before owners existed has no owner_id
+        # column; add it in place.  Existing rows read as ownerless,
+        # which reconcile treats as abandoned, as it always did.
+        columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(assignments)")}
+        if "owner_id" not in columns:
+            self._conn.execute(
+                "ALTER TABLE assignments ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''"
+            )
+        # Owners silent far past any lease are gone for good (a crash
+        # leaves its row behind); prune them so the table stays the
+        # size of the servers that recently lived.  Their assignments
+        # keep the dead owner id, which reads as abandoned either way.
+        self._conn.execute(
+            "DELETE FROM owners WHERE heartbeat_at < ?",
+            (time.time() - max(self.lease_seconds, 3600.0),),
+        )
+        self._conn.execute(
+            "INSERT INTO owners (owner_id, heartbeat_at) VALUES (?, ?)",
+            (self.owner_id, time.time()),
+        )
+        self._conn.commit()
+        if self.path != ":memory:":
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop,
+                name=f"squad-heartbeat-{self.owner_id}",
+                daemon=True,
+            )
+            self._heartbeat_thread.start()
+
+    # ------------------------------------------------------------------ owner
+    def _heartbeat_loop(self) -> None:
+        """Keep this owner's lease fresh while the store is open.
+
+        Its own connection, so heartbeating never joins a transaction
+        the store's connection is in the middle of.  A lock timeout
+        just skips a beat; the lease has room for several.
+        """
+        interval = min(_HEARTBEAT_SECONDS, self.lease_seconds / 5)
+        conn = sqlite3.connect(self.path, timeout=5.0)
+        try:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            while not self._heartbeat_stop.wait(interval):
+                try:
+                    conn.execute(
+                        "UPDATE owners SET heartbeat_at = ? WHERE owner_id = ?",
+                        (time.time(), self.owner_id),
+                    )
+                    conn.commit()
+                except sqlite3.OperationalError:
+                    conn.rollback()
+        except sqlite3.Error:
+            # The ledger went away under this store (its directory was
+            # removed, say).  Stop heartbeating: this owner's work
+            # then reads as abandoned, which is the honest verdict
+            # for a store that can no longer write.
+            return
+        finally:
+            conn.close()
+
+    def _stop_heartbeat(self) -> None:
+        self._heartbeat_stop.set()
+        thread = self._heartbeat_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=_HEARTBEAT_SECONDS + 5)
+        self._heartbeat_thread = None
+
+    def _touch_owner(self) -> None:
+        """Refresh this owner's heartbeat on the store's connection,
+        so a reconcile never mistakes its own live work for a dead
+        owner's (an in-memory store has no heartbeat thread)."""
+        self._conn.execute(
+            "INSERT INTO owners (owner_id, heartbeat_at) VALUES (?, ?)"
+            " ON CONFLICT(owner_id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at",
+            (self.owner_id, time.time()),
         )
         self._conn.commit()
 
+    def _owner_is_live(self, owner_id: str) -> bool:
+        """Whether ``owner_id`` is still heartbeating inside its lease."""
+        if not owner_id:
+            return False
+        row = self._conn.execute(
+            "SELECT heartbeat_at FROM owners WHERE owner_id = ?", (owner_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        return time.time() - float(row["heartbeat_at"]) <= self.lease_seconds
+
+    def _claim_if_abandoned(self, assignment_id: str) -> bool:
+        """Take ownership of an assignment whose owner is gone.
+
+        The liveness re-read and the claim run in one immediate
+        transaction, so an owner's heartbeat cannot land between the
+        check and the claim: either the heartbeat was already fresh
+        when the lock was taken (the work is live, claim refused) or
+        the owner had been silent past its lease (the work is
+        abandoned, and this store adopts it before writing any
+        verdict).  A settled assignment is never claimed.
+        """
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT status, owner_id FROM assignments WHERE id = ?",
+                (assignment_id,),
+            ).fetchone()
+            if row is None or row["status"] in TERMINAL_STATUSES:
+                self._conn.rollback()
+                return False
+            if self._owner_is_live(row["owner_id"]):
+                self._conn.rollback()
+                return False
+            self._conn.execute(
+                "UPDATE assignments SET owner_id = ? WHERE id = ?",
+                (self.owner_id, assignment_id),
+            )
+        except BaseException:
+            self._conn.rollback()
+            raise
+        self._conn.commit()
+        return True
+
     def close(self) -> None:
-        self._conn.close()
+        """Stop heartbeating and deregister: this owner's open work
+        is abandoned from here, for the next startup to reconcile."""
+        if self._closed:
+            return
+        self._closed = True
+        self._stop_heartbeat()
+        try:
+            self._conn.execute("DELETE FROM owners WHERE owner_id = ?", (self.owner_id,))
+            self._conn.commit()
+        finally:
+            self._conn.close()
 
     # ------------------------------------------------------------------ rows
     @staticmethod
@@ -290,6 +481,7 @@ class SquadStore:
             level=row["level"],
             created_at=row["created_at"],
             settled_at=row["settled_at"],
+            owner_id=row["owner_id"],
         )
 
     def get(self, assignment_id: str) -> Assignment | None:
@@ -312,21 +504,21 @@ class SquadStore:
         if status is not None:
             sql += " WHERE status = ?"
             params = (status,)
-        rows = self._conn.execute(sql + " ORDER BY created_at, id", params).fetchall()
+        rows = self._conn.execute(sql + " ORDER BY created_at, rowid", params).fetchall()
         return [self._row_to_assignment(row) for row in rows]
 
     def open_assignments(self) -> builtins.list[Assignment]:
         """Every assignment with no terminal state yet, oldest first."""
         marks = ", ".join("?" for _ in TERMINAL_STATUSES)
         rows = self._conn.execute(
-            f"SELECT * FROM assignments WHERE status NOT IN ({marks}) ORDER BY created_at, id",
+            f"SELECT * FROM assignments WHERE status NOT IN ({marks}) ORDER BY created_at, rowid",
             tuple(sorted(TERMINAL_STATUSES)),
         ).fetchall()
         return [self._row_to_assignment(row) for row in rows]
 
     def children(self, parent_id: str) -> builtins.list[Assignment]:
         rows = self._conn.execute(
-            "SELECT * FROM assignments WHERE parent_id = ? ORDER BY created_at, id",
+            "SELECT * FROM assignments WHERE parent_id = ? ORDER BY created_at, rowid",
             (parent_id,),
         ).fetchall()
         return [self._row_to_assignment(row) for row in rows]
@@ -435,15 +627,25 @@ class SquadStore:
     ) -> Assignment:
         self._conn.execute(
             "INSERT INTO assignments (id, parent_id, depth, origin, mode, role,"
-            " brief, status, outcome, result, level, created_at, settled_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', '', '', ?, ?, '')",
-            (assignment_id, parent_id, depth, origin, mode, role, brief, level, _now()),
+            " brief, status, outcome, result, level, created_at, settled_at, owner_id)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', '', '', ?, ?, '', ?)",
+            (
+                assignment_id,
+                parent_id,
+                depth,
+                origin,
+                mode,
+                role,
+                brief,
+                level,
+                _now(),
+                self.owner_id,
+            ),
         )
         detail = f"depth {depth}, mode {mode}"
         if level:
             detail += f", ceiling {level}"
         self._append_event(assignment_id, "enqueued", detail)
-        self._conn.commit()
         return self._require(assignment_id)
 
     def create_root(
@@ -462,7 +664,7 @@ class SquadStore:
         ceiling it was formed with); unnamed means no ceiling."""
         brief = self._check_fields(origin, mode, brief)
         level = _check_level(level)
-        return self._insert(
+        assignment = self._insert(
             assignment_id=assignment_id or "a_" + uuid.uuid4().hex[:12],
             parent_id=None,
             depth=0,
@@ -472,6 +674,8 @@ class SquadStore:
             brief=brief,
             level=level,
         )
+        self._conn.commit()
+        return assignment
 
     def enqueue(
         self,
@@ -489,9 +693,51 @@ class SquadStore:
         The child's level is composed here, at enqueue, from the
         parent's frozen level and the level the caller names (see
         :func:`compose_level`); what is stored never moves again.
+        ``role`` is recorded as a label only: no role preset is
+        looked up here, so the frozen level is the tighter of the
+        parent's and the ``level`` named by the caller, and naming
+        none inherits the parent's (or stays unnamed, with no
+        ceiling at run time, when the parent froze none).  Squad
+        work that should carry its preset's ceiling goes through
+        ``Squad.dispatch``, which names that ceiling here.
+
+        The duplicate check, the per-root limit and the insert run in
+        one immediate transaction: a second connection enqueueing at
+        the same moment waits, then re-reads state that includes the
+        winner's row, so two identical briefs (or two assignments
+        past the root cap) cannot both slip through the gap between
+        check and insert.
         """
         brief = self._check_fields(origin, mode, brief)
         level = _check_level(level)
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            assignment = self._enqueue_locked(
+                parent_id=parent_id,
+                origin=origin,
+                brief=brief,
+                mode=mode,
+                role=role,
+                level=level,
+                assignment_id=assignment_id,
+            )
+        except BaseException:
+            self._conn.rollback()
+            raise
+        self._conn.commit()
+        return assignment
+
+    def _enqueue_locked(
+        self,
+        *,
+        parent_id: str,
+        origin: str,
+        brief: str,
+        mode: str,
+        role: str,
+        level: str,
+        assignment_id: str | None,
+    ) -> Assignment:
         parent = self.get(parent_id)
         if parent is None:
             raise EnqueueRefused(
@@ -561,9 +807,22 @@ class SquadStore:
             raise ValueError(f"status must be one of {STATUSES}")
         if new_status not in TRANSITIONS[current.status]:
             raise InvalidTransition(f"{current.status} may not become {new_status}")
-        self._conn.execute(
-            "UPDATE assignments SET status = ? WHERE id = ?", (new_status, assignment_id)
+        # One conditional update on the status just read: if another
+        # connection moved (or settled) the assignment in between, the
+        # update matches no row and this move is refused rather than
+        # overwriting the state that won.
+        # Moving an assignment adopts it: the mover is the owner a
+        # later reconcile must see heartbeating to leave it alone.
+        cursor = self._conn.execute(
+            "UPDATE assignments SET status = ?, owner_id = ? WHERE id = ? AND status = ?",
+            (new_status, self.owner_id, assignment_id, current.status),
         )
+        if cursor.rowcount == 0:
+            self._conn.rollback()
+            fresh = self.get(assignment_id)
+            if fresh is None:
+                raise AssignmentNotFound(assignment_id)
+            raise InvalidTransition(f"{fresh.status} may not become {new_status}")
         self._append_event(assignment_id, "status", f"{current.status} to {new_status}")
         self._conn.commit()
         return self._require(assignment_id)
@@ -584,17 +843,37 @@ class SquadStore:
         """
         if status not in TERMINAL_STATUSES:
             raise ValueError(f"settle needs a terminal status, one of {sorted(TERMINAL_STATUSES)}")
-        current = self._require(assignment_id)
-        if current.terminal:
+        # The terminal write is a single conditional update: it only
+        # matches while the assignment is still open, and the settled
+        # event is appended in the same transaction, so the state and
+        # its event land together or not at all.  Two connections can
+        # both attempt the settle, but only the first update matches a
+        # row; the second matches none, however the reads interleaved,
+        # and is refused below instead of writing a conflicting
+        # terminal state and a second settled event.
+        marks = ", ".join("?" for _ in TERMINAL_STATUSES)
+        cursor = self._conn.execute(
+            "UPDATE assignments SET status = ?, outcome = ?, result = ?, settled_at = ?,"
+            f" owner_id = ? WHERE id = ? AND status NOT IN ({marks})",
+            (
+                status,
+                outcome,
+                _truncate_result(result),
+                _now(),
+                self.owner_id,
+                assignment_id,
+                *sorted(TERMINAL_STATUSES),
+            ),
+        )
+        if cursor.rowcount == 0:
+            self._conn.rollback()
+            current = self.get(assignment_id)
+            if current is None:
+                raise AssignmentNotFound(assignment_id)
             raise AlreadySettled(
                 f"{assignment_id} already settled as {current.status};"
                 " a terminal state is written once"
             )
-        self._conn.execute(
-            "UPDATE assignments SET status = ?, outcome = ?, result = ?, settled_at = ?"
-            " WHERE id = ?",
-            (status, outcome, _truncate_result(result), _now(), assignment_id),
-        )
         self._append_event(assignment_id, "settled", f"{status}: {outcome}" if outcome else status)
         self._conn.commit()
         return self._require(assignment_id)
@@ -607,51 +886,120 @@ class SquadStore:
         ).fetchone()
         return int(row["n"])
 
+    def _has_started(self, assignment: Assignment) -> bool:
+        """Whether the assignment ever entered ``running``.
+
+        The lifecycle never returns to ``queued``, so a queued
+        assignment with no move to ``running`` in its events has
+        provably not started.  Anything else (a status past queued,
+        or a recorded move into ``running``) may already have acted.
+        """
+        if assignment.status != "queued":
+            return True
+        row = self._conn.execute(
+            "SELECT 1 FROM events WHERE assignment_id = ? AND kind = 'status'"
+            " AND detail LIKE '% to running' LIMIT 1",
+            (assignment.id,),
+        ).fetchone()
+        return row is not None
+
 
 def reconcile_on_startup(store: SquadStore, evidence: EvidenceFn | None = None) -> ReconcileReport:
-    """Settle the ledger's open assignments after a restart, on the record.
+    """Settle the ledger's abandoned assignments after a restart, on
+    the record.  Only abandoned work is reconciled: an assignment
+    whose owner still heartbeats belongs to a live server (a second
+    server sharing this ledger, or this store itself) and is left
+    exactly as it is, listed under ``live`` in the report, so the
+    result its owner eventually settles is the one that lands.
+    Abandoned means the owner is gone: it closed cleanly, its
+    heartbeat is silent past the lease after a crash, or the row
+    predates owners and never had one.  Each abandoned assignment is
+    claimed by this store before any verdict is written, so a
+    spared assignment is adopted by the server that spared it and a
+    later startup reconciles it only once that server is gone too.
 
-    An assignment that already acted on the outside world (the
+    An abandoned assignment that already acted on the outside world (the
     injected evidence check says so, from a ledger or an audit file,
     never from the task's own account) is settled ``failed`` with the
     outcome ``interrupted`` and is never run again: repeating it could
-    repeat the action.  An assignment with no such evidence is spared
+    repeat the action.
+
+    An assignment that had already started (it left ``queued``) but
+    has no finished cost record is uncertain, not safe: cost records
+    are written for finished tasks, so a missing record cannot show
+    that a started assignment did nothing.  It is settled ``failed``
+    with the outcome ``uncertain`` and listed under ``uncertain`` in
+    the report, so a person can look at it; it is never marked for
+    retry and never run again automatically.
+
+    Only an assignment that provably never started (still ``queued``,
+    never moved to ``running``) with no evidence against it is spared
     exactly once, by a retry mark in its events; a later startup that
-    still finds it open settles it the same way.  Reconcile only
+    still finds it open settles it as interrupted.  Reconcile only
     writes verdicts in the ledger: it resumes nothing itself.
 
     With no evidence check supplied, every assignment counts as
     having no evidence.  That is the honest default until a caller
-    wires a real one (see :func:`ledger_evidence`).
+    wires a real one (see :func:`ledger_evidence`): it changes
+    nothing for started work, which stays uncertain either way.
     """
     check = evidence if evidence is not None else _no_evidence
     interrupted: list[str] = []
     retry_marked: list[str] = []
+    uncertain: list[str] = []
+    live: list[str] = []
+    store._touch_owner()
     for assignment in store.open_assignments():
-        if check(assignment):
-            store.settle(assignment.id, "failed", outcome="interrupted")
-            store.append_event(
-                assignment.id,
-                "reconcile",
-                "interrupted: external action on record, never re-run",
-            )
-            interrupted.append(assignment.id)
-        elif store.retry_marks(assignment.id) >= 1:
-            store.settle(assignment.id, "failed", outcome="interrupted")
-            store.append_event(
-                assignment.id,
-                "reconcile",
-                "interrupted: already spared one restart, still open",
-            )
-            interrupted.append(assignment.id)
-        else:
-            store.append_event(
-                assignment.id,
-                RETRY_EVENT,
-                "no external action on record; may be run once more",
-            )
-            retry_marked.append(assignment.id)
-    return ReconcileReport(interrupted=interrupted, retry_marked=retry_marked)
+        try:
+            if not store._claim_if_abandoned(assignment.id):
+                # Not claimed: either its owner is still heartbeating
+                # (live work, left alone) or it settled under us
+                # (nothing to write).  Re-read to tell the two apart.
+                fresh = store.get(assignment.id)
+                if fresh is not None and not fresh.terminal:
+                    live.append(assignment.id)
+                continue
+            if check(assignment):
+                store.settle(assignment.id, "failed", outcome="interrupted")
+                store.append_event(
+                    assignment.id,
+                    "reconcile",
+                    "interrupted: external action on record, never re-run",
+                )
+                interrupted.append(assignment.id)
+            elif store._has_started(assignment):
+                store.settle(assignment.id, "failed", outcome="uncertain")
+                store.append_event(
+                    assignment.id,
+                    "reconcile",
+                    "uncertain: started, no finished cost record;"
+                    " may have acted, never re-run automatically",
+                )
+                uncertain.append(assignment.id)
+            elif store.retry_marks(assignment.id) >= 1:
+                store.settle(assignment.id, "failed", outcome="interrupted")
+                store.append_event(
+                    assignment.id,
+                    "reconcile",
+                    "interrupted: already spared one restart, still open",
+                )
+                interrupted.append(assignment.id)
+            else:
+                store.append_event(
+                    assignment.id,
+                    RETRY_EVENT,
+                    "never started, no external action on record; may be run once more",
+                )
+                retry_marked.append(assignment.id)
+        except AlreadySettled:
+            # Another connection settled this assignment first (its
+            # own settle, or a reconcile racing this one).  The
+            # terminal state that won stands; this reconcile writes
+            # no verdict of its own for it.
+            continue
+    return ReconcileReport(
+        interrupted=interrupted, retry_marked=retry_marked, uncertain=uncertain, live=live
+    )
 
 
 def ledger_evidence(path: Path | str) -> EvidenceFn:
@@ -665,7 +1013,10 @@ def ledger_evidence(path: Path | str) -> EvidenceFn:
     Callers recording squad work must record it under the assignment
     id for this check to see it.  A missing file means no evidence,
     and a line that does not parse is skipped, the posture the cost
-    store itself takes.
+    store itself takes.  No evidence is not proof that nothing
+    happened: records are written for finished tasks, so reconcile
+    treats started work with no record as uncertain on its own,
+    without asking this check to clear it.
     """
     ledger_path = Path(path)
     acted: set[str] | None = None
@@ -693,6 +1044,7 @@ __all__ = [
     "LEVELS",
     "MODES",
     "ORIGINS",
+    "OWNER_LEASE_SECONDS",
     "RESULT_LIMIT",
     "STATUSES",
     "TERMINAL_STATUSES",
