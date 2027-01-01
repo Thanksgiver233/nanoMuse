@@ -338,11 +338,17 @@ def test_two_processes_interleaved_appends_verify(tmp_path: Path) -> None:
     # would pass a thread test and still fork the chain across processes.
     path = tmp_path / "audit.jsonl"
     methods = multiprocessing.get_all_start_methods()
-    context = multiprocessing.get_context("fork" if "fork" in methods else "spawn")
+    # Darwin defaults to spawn for a reason: forking a process that has
+    # loaded the Security framework (keyring) and started threads can
+    # deadlock in the child before it writes anything.
+    method = "spawn" if sys.platform == "darwin" or "fork" not in methods else "fork"
+    context = multiprocessing.get_context(method)
     barrier = context.Barrier(2)
     per_writer = 15
     processes = [
-        context.Process(target=_process_writer, args=(str(path), label, per_writer, barrier))
+        context.Process(
+            target=_process_writer, args=(str(path), label, per_writer, barrier), daemon=True
+        )
         for label in ("one", "two")
     ]
     for process in processes:
@@ -362,6 +368,10 @@ def test_two_processes_interleaved_appends_verify(tmp_path: Path) -> None:
         for process in processes:
             if process.is_alive():
                 process.terminate()
+                process.join(timeout=10)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=10)
 
 
 def test_the_verify_command_reports_ok_and_broken(
