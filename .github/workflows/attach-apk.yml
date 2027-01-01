@@ -182,3 +182,5 @@ jobs:
           sha256sum nanoMuse-1.0.11-arm64.apk > nanoMuse-1.0.11-arm64.apk.sha256
           (cd packages && sha256sum * > SHA256SUMS-desktop.txt && cat SHA256SUMS-desktop.txt)
           gh release upload v1.0.11 packages/* nanoMuse-1.0.11-arm64.apk nanoMuse-1.0.11-arm64.apk.sha256 --repo Thanksgiver233/nanoMuse --clobber
+
+# Retry 2 for macos-arm64: two earlier attempts queued until the platform cancelled them.
