@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -185,3 +185,4 @@ jobs:
 
 # Retry 2 for macos-arm64: two earlier attempts queued until the platform cancelled them.
 # Retry 3 on macos-14 after four queued cancellations on macos-latest.
+# Retry 4 on macos-15; macos-14 was cancelled instantly with no runner.
