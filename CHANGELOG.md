@@ -6,6 +6,22 @@ All notable changes to nanoMuse. The format follows [Keep a Changelog](https://k
 
 ### Cloud
 
+### Runtime
+
+### Web
+
+### Desktop
+
+### Android
+
+### iOS
+
+### Project
+
+## [1.0.11] - 2027-01-01 · Bastion
+
+### Cloud
+
 - **Hub call recovery was bound to the original request and fails closed.** A kept result is now tied to a fingerprint of the call that produced it: a retry with the same id but different arguments is refused as `retry_mismatch` instead of being handed the old answer, a retry with no kept result is refused as `result_unavailable` instead of running the call again, and the kept result is reachable even while the target device is offline. The client also checks that a relay advertises result replay before re-sending a dropped call, so an older relay never runs a call twice. The wire protocol did not change, so older clients are protected by the relay side alone. (Backfilled from nano-muse/nanoMuse#931.)
 
 ### Runtime
