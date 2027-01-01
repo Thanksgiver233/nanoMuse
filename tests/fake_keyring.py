@@ -29,6 +29,11 @@ except ImportError:  # an environment without the dev dependency installed
 
 
 STORE_ENV = "NANOMUSE_TEST_KEYRING_FILE"
+# The gatekeeper tests install their own fake through
+# install_fake_keychain, which names its file with this variable;
+# it wins over the conftest store when both are set.
+_FILE_ENV = "NANOMUSE_FAKE_KEYRING_FILE"
+_BACKEND = "tests.fake_keyring.FileKeyring"
 
 
 class FileKeyring(KeyringBackend):  # type: ignore[valid-type,misc]
@@ -37,7 +42,7 @@ class FileKeyring(KeyringBackend):  # type: ignore[valid-type,misc]
     priority = 1  # type: ignore[assignment]
 
     def _path(self) -> Path:
-        return Path(os.environ[STORE_ENV])
+        return Path(os.environ.get(_FILE_ENV) or os.environ[STORE_ENV])
 
     def _load(self) -> dict[str, str]:
         try:
@@ -80,3 +85,26 @@ class FileKeyring(KeyringBackend):  # type: ignore[valid-type,misc]
         except KeyError:
             raise PasswordDeleteError("no such password") from None
         self._save(data)
+
+
+def install_fake_keychain(monkeypatch, tmp_path: Path) -> Path:  # type: ignore[no-untyped-def]
+    """Point this process and its children at a fresh fake keychain file.
+
+    ``PYTHONPATH`` gains the repository root so the child can import the
+    backend wherever pytest was started from."""
+    store_file = tmp_path / "fake-keyring.json"
+    monkeypatch.setenv(_FILE_ENV, str(store_file))
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", _BACKEND)
+    # The parent process too, explicitly: keyring caches the backend it
+    # first loaded, so the environment alone would not move a parent that
+    # already touched the real keychain in an earlier test.
+    try:
+        import keyring
+
+        keyring.set_keyring(FileKeyring())
+    except ImportError:
+        pass
+    root = str(Path(__file__).resolve().parent.parent)
+    existing = os.environ.get("PYTHONPATH", "")
+    monkeypatch.setenv("PYTHONPATH", root + (os.pathsep + existing if existing else ""))
+    return store_file
