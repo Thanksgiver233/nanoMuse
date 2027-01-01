@@ -676,6 +676,8 @@ class GatekeeperServer:
                 return self._decide(req_id, request)
             if op == "grant":
                 return self._grant(req_id, request)
+            if op == "revoke":
+                return self._revoke(req_id, request)
             if op == "verify":
                 return self._verify(req_id, request)
             return {"id": req_id, "error": f"unknown op {str(op)[:40]!r}"}
@@ -745,6 +747,20 @@ class GatekeeperServer:
         conversation = str(conversation)[:200] if conversation else None
         self.grants.add(tool, target, scope, conversation)
         return {"id": req_id, "ok": True, "stored": True, "key": grant_key(tool, target)}
+
+    def _revoke(self, req_id: Any, request: dict[str, Any]) -> dict[str, Any]:
+        """Take a standing permission back here too, paused or not.
+
+        The Sentinel mirrors every revocation (a ``key``, or ``null``
+        for all of them) so this store cannot settle a call on a grant
+        the person already revoked, and a paused grant revoked before
+        the old policy returns cannot revive here either."""
+        key = request.get("key")
+        if key is None:
+            self.grants.clear()
+            return {"id": req_id, "ok": True, "revoked": True}
+        revoked = self.grants.revoke(str(key)[:300])
+        return {"id": req_id, "ok": True, "revoked": revoked}
 
     def _verify(self, req_id: Any, request: dict[str, Any]) -> dict[str, Any]:
         entry = request.get("entry")
@@ -905,6 +921,14 @@ class GatekeeperClient:
             }
         )
         return bool(response.get("stored"))
+
+    def revoke(self, key: str | None) -> bool:
+        """Hand a revocation to the gatekeeper, whose store settles its
+        decisions: one grant by ``key``, or every grant when ``key`` is
+        ``None``. Paused grants are revoked the same way, so restoring
+        the old policy cannot revive one the person took back."""
+        response = self._call({"id": f"revoke-{time.monotonic_ns()}", "op": "revoke", "key": key})
+        return bool(response.get("revoked"))
 
     def verify_entry(self, entry: dict[str, Any]) -> bool:
         response = self._call({"id": "verify", "op": "verify", "entry": entry})

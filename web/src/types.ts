@@ -103,6 +103,9 @@ export interface Grant {
   granted_at: string;
   expires_at: string | null;
   task_id?: string | null;
+  conversation_id?: string | null;
+  /** The approval policy changed since this was given: listed and revocable, but it settles nothing. */
+  paused?: boolean;
 }
 
 export interface QuestionEvent extends BaseEvent {

@@ -266,9 +266,26 @@ class Sentinel:
     # ------------------------------------------------------------------ grants
     def forget_approvals(self) -> None:
         self.grants.clear()
+        self._mirror_revoke(None)
 
     def revoke(self, key: str) -> bool:
-        return self.grants.revoke(key)
+        revoked = self.grants.revoke(key)
+        self._mirror_revoke(key)
+        return revoked
+
+    def _mirror_revoke(self, key: str | None) -> None:
+        """Tell the gatekeeper about a revocation, so its own store drops
+        the grant too, paused or not: a grant taken back before the old
+        policy returns must not revive on either side. Best effort, like
+        mirroring a grant: the local store and the shared approvals file
+        already record the revocation, so a gatekeeper that misses it
+        reloads without the grant at its next start."""
+        if self.gatekeeper is None:
+            return
+        try:
+            self.gatekeeper.revoke(key)
+        except GatekeeperUnavailable as exc:
+            logger.warning("sentinel: revocation not mirrored to the gatekeeper: {}", exc)
 
     def active_grants(self) -> list[Grant]:
         ctx = _current_task.get()

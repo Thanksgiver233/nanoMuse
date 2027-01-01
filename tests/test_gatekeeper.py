@@ -524,3 +524,23 @@ async def test_the_child_reads_its_key_from_the_fake_keychain(tmp_path: Path):
     finally:
         await sup.stop()
         _drop_spawn_key()
+
+
+def test_gatekeeper_revoke_drops_the_grant_and_clear_drops_all(supervisor, client):
+    # A revocation mirrored from the Sentinel lands here too, so this
+    # store cannot settle a call on a grant the person took back, and a
+    # paused grant revoked before the old policy returns stays gone.
+    assert client.grant("send_email", "boss@example.com", "always") is True
+    assert client.revoke("send_email:boss@example.com") is True
+    assert client.revoke("send_email:boss@example.com") is False, "already gone"
+    plain = CallAssessment(
+        risk=RiskLevel.SENSITIVE,
+        summary="send mail",
+        egress=True,
+        egress_target="boss@example.com",
+        egress_configured=True,
+    )
+    assert client.decide("send_email", {"to": "boss@example.com"}, plain).decision == Decision.ASK
+    assert client.grant("send_email", "boss@example.com", "always") is True
+    assert client.revoke(None) is True, "forgetting every approval clears this store too"
+    assert client.decide("send_email", {"to": "boss@example.com"}, plain).decision == Decision.ASK
