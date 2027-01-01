@@ -12,7 +12,7 @@ import pytest
 from nanomuse.calendar import CalendarFeeds, expand, make_ics, parse_ics
 from nanomuse.calendar.ics import parse_duration, unescape, unfold
 from nanomuse.config import CalendarFeedSettings, CalendarSettings
-from nanomuse.tools import Calendar
+from nanomuse.tools import Calendar, calendar_tool
 
 TZ = ZoneInfo("Asia/Shanghai")
 
@@ -250,7 +250,15 @@ async def test_feeds_fetch_over_http_and_report_a_broken_one(
     assert seen[0] == "https://cal.example/good.ics", "a webcal:// link is fetched over https"
 
 
-async def test_calendar_tool(tmp_path: Path):
+async def test_calendar_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):  # noqa: ANN001, ANN206
+            return cls(2026, 9, 23, 12, tzinfo=tz)
+
+    # Search is deliberately relative to today; pin today to the fixture's week
+    # so this test does not expire as the calendar moves on.
+    monkeypatch.setattr(calendar_tool, "datetime", FixedDateTime)
     ics_file = tmp_path / "work.ics"
     ics_file.write_text(FEED, encoding="utf-8")
     feeds = CalendarFeeds(settings_for(str(ics_file)), tz=TZ)
