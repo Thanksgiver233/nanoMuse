@@ -110,7 +110,7 @@ jobs:
             harness/desktop/dist/*.zip
           if-no-files-found: error
 
-  attach:
+  attach-mac:
     needs: macos-arm64
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -129,6 +129,40 @@ jobs:
         with:
           name: nanomuse-desktop-macos-arm64
           path: packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nanoMuse-debug-apk
+          run-id: 53128214036
+          github-token: ${{ github.token }}
+          path: apk
+      - name: Verify the APK, checksum the desktop set, upload everything
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: 0b46a06115ffdd3b37cec3eb6917f831ca8ded738b51ae61c8d2ea2b1b8ffd66
+        run: |
+          ls -la packages apk
+          mv apk/app-debug.apk nanoMuse-1.0.11-arm64.apk
+          actual=$(sha256sum nanoMuse-1.0.11-arm64.apk | cut -d' ' -f1)
+          echo "sha256: $actual"
+          test "$actual" = "$EXPECTED"
+          sha256sum nanoMuse-1.0.11-arm64.apk > nanoMuse-1.0.11-arm64.apk.sha256
+          (cd packages && sha256sum * > SHA256SUMS-desktop.txt && cat SHA256SUMS-desktop.txt)
+          gh release upload v1.0.11 packages/* nanoMuse-1.0.11-arm64.apk nanoMuse-1.0.11-arm64.apk.sha256 --repo Thanksgiver233/nanoMuse --clobber
+
+  attach-base:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nanomuse-desktop-*
+          run-id: 53129996477
+          github-token: ${{ github.token }}
+          path: packages
+          merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nanoMuse-debug-apk
