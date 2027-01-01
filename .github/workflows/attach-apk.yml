@@ -186,3 +186,4 @@ jobs:
 # Retry 2 for macos-arm64: two earlier attempts queued until the platform cancelled them.
 # Retry 3 on macos-14 after four queued cancellations on macos-latest.
 # Retry 4 on macos-15; macos-14 was cancelled instantly with no runner.
+# Retry 5; macos-15 also queued until cancelled.
