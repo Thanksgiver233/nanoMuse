@@ -389,7 +389,6 @@ async def test_repeated_sensitive_action_asks_again_either_way(tmp_path: Path):
         assert len(asks) == 2, on  # the repeat is approved afresh, grant or not
 
 
-
 # ---------------------------------------------------------------------------
 # The web app when the gatekeeper cannot start: it must not present as
 # healthy. Within the startup grace the server refuses to open at all;
