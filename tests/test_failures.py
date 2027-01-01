@@ -28,12 +28,18 @@ def test_relay_refusals_are_named_by_code():
 
     # the streaming path: openai.APIError with the relay's body and no HTTP status
     exc = openai.APIError(
-        "The relay's model provider refused its key", request=None, body={"code": "upstream_auth"}
-    )  # type: ignore[arg-type]
+        "The relay's model provider refused its key",
+        request=httpx.Request("POST", "https://relay.test/v1/chat/completions"),
+        body={"code": "upstream_auth"},
+    )
     code, text = describe_failure(exc)
     assert code == "relay" and "operator" in text
 
-    exc = openai.APIError("busy", request=None, body={"code": "upstream_503", "message": "x"})  # type: ignore[arg-type]
+    exc = openai.APIError(
+        "busy",
+        request=httpx.Request("POST", "https://relay.test/v1/chat/completions"),
+        body={"code": "upstream_503", "message": "x"},
+    )
     assert describe_failure(exc)[0] == "provider"
 
 
