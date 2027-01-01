@@ -11,8 +11,10 @@ keychain as the test process.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+from collections.abc import Iterator
 import tempfile
 from pathlib import Path
 
@@ -91,7 +93,8 @@ def install_fake_keychain(monkeypatch, tmp_path: Path) -> Path:  # type: ignore[
     """Point this process and its children at a fresh fake keychain file.
 
     ``PYTHONPATH`` gains the repository root so the child can import the
-    backend wherever pytest was started from."""
+    backend wherever pytest was started from. Prefer ``fake_keychain``,
+    which also restores the backend this process had before."""
     store_file = tmp_path / "fake-keyring.json"
     monkeypatch.setenv(_FILE_ENV, str(store_file))
     monkeypatch.setenv("PYTHON_KEYRING_BACKEND", _BACKEND)
@@ -108,3 +111,29 @@ def install_fake_keychain(monkeypatch, tmp_path: Path) -> Path:  # type: ignore[
     existing = os.environ.get("PYTHONPATH", "")
     monkeypatch.setenv("PYTHONPATH", root + (os.pathsep + existing if existing else ""))
     return store_file
+
+
+@contextlib.contextmanager
+def fake_keychain(monkeypatch, tmp_path: Path) -> Iterator[Path]:  # type: ignore[no-untyped-def]
+    """Install the fake keychain for one test, then put the old backend back.
+
+    ``keyring.set_keyring`` has no unset, and monkeypatch only restores the
+    environment: without this, the fake stayed installed for every later
+    test in the process, pointing at a tmp file that no longer exists, so
+    a later ``get_password`` silently answered empty and a later
+    ``set_password`` failed instead of reaching the real backend. Restoring
+    the previous backend object (or None, meaning not loaded yet, so the
+    next use detects afresh) keeps the fake inside the test that asked
+    for it."""
+    try:
+        import keyring
+        import keyring.core
+    except ImportError:
+        keyring = None  # type: ignore[assignment]
+    previous = keyring.core._keyring_backend if keyring is not None else None
+    store_file = install_fake_keychain(monkeypatch, tmp_path)
+    try:
+        yield store_file
+    finally:
+        if keyring is not None:
+            keyring.core._keyring_backend = previous
