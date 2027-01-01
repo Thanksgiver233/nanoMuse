@@ -98,7 +98,19 @@ class PersistentCostLedger(CostLedger):
         else:
             import fcntl
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            # Bounded like the Windows wait above, so a holder that never
+            # releases ends in an error instead of hanging every writer.
+            deadline = time.monotonic() + LOCK_WAIT_S
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                except BlockingIOError as exc:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"another process held the cost ledger lock for {LOCK_WAIT_S:.0f}s"
+                        ) from exc
+                    time.sleep(0.05)
 
     @staticmethod
     def _unlock(handle: IO[str]) -> None:

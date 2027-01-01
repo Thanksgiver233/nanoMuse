@@ -512,7 +512,23 @@ class AuditLog:
         except ImportError:  # Windows has no fcntl
             _lock_windows(fh)
         else:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)  # type: ignore[attr-defined]
+            # Bounded like the Windows wait: a holder that never releases
+            # (blocked in a keychain prompt, say) must end in an error the
+            # caller can report, not hang every later writer forever.
+            deadline = time.monotonic() + _LOCK_WAIT_S
+            while True:
+                try:
+                    fcntl.flock(  # type: ignore[attr-defined]
+                        fh.fileno(),
+                        fcntl.LOCK_EX | fcntl.LOCK_NB,  # type: ignore[attr-defined]
+                    )
+                    return
+                except BlockingIOError as exc:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"another process held the audit log lock for {_LOCK_WAIT_S:.0f}s"
+                        ) from exc
+                    time.sleep(0.05)
 
     @staticmethod
     def _unlock_file(fh: IO[str]) -> None:
